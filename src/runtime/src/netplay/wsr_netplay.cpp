@@ -408,14 +408,23 @@ void RecordRemoteHash(uint32_t frame, uint64_t hash) {
 uint64_t ComputeMem1Hash() {
     constexpr uint32_t kBase = Memory::kMem1CachedBase; // 0x80000000
     constexpr size_t kSize = Memory::kMem1Size;         // 24 MiB
+    // Exclude GX FIFO ring (0x807E9200..0x80869200) which is updated asynchronously
+    // by the host GX thread at GPU speed.
+    constexpr size_t kGxFifoOff = 0x007E9200u;
+    constexpr size_t kGxFifoEnd = 0x00869200u;
     uint64_t hash = kFnvOffsetBasis;
     if (Memory::Contains(kBase, kSize)) {
         if (uint8_t* ptr = Memory::GetPointer(kBase, kSize)) {
-            return Fnv1a(ptr, kSize, hash);
+            hash = Fnv1a(ptr, kGxFifoOff, hash);
+            hash = Fnv1a(ptr + kGxFifoEnd, kSize - kGxFifoEnd, hash);
+            return hash;
         }
     }
     // Fallback (memory partially mapped): strided scalar reads.
     for (size_t offset = 0; offset + 4 <= kSize; offset += 64) {
+        if (offset >= kGxFifoOff && offset < kGxFifoEnd) {
+            continue;
+        }
         uint32_t value = 0;
         if (!Memory::TryRead32(kBase + static_cast<uint32_t>(offset), value)) {
             continue;
