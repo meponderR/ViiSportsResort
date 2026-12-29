@@ -7,6 +7,7 @@ pub mod launcher;
 pub mod mii;
 pub mod mii_db;
 pub mod miis;
+pub mod native;
 pub mod ndk;
 pub mod pipeline;
 pub mod process;

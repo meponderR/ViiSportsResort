@@ -11,8 +11,9 @@ It makes the archive for the system it runs on, in build/release: ViiSportsBuild
     kit/               this repository's sources, with the translator, Dawn and the Quest app already built, the last
                        one without the game (tools/quest_kit.py)
 
-The version comes from src/builder/Cargo.toml; the game, the Quest app and the translator must have the same one. Needs Rust, the .NET SDK, git and a Windows build of Dawn: either
-tools/dawn-vulkan (tools/build_dawn_vulkan.ps1) or, elsewhere, `--dawn-from <the Windows release zip>`. The Quest
+The version comes from src/builder/Cargo.toml; the game, the Quest app and the translator must have the same one. Needs Rust, the .NET SDK, git and a build of Dawn for the
+game that this system makes: tools/dawn-vulkan on Windows (tools/build_dawn_vulkan.ps1) and tools/dawn-linux-<arch> on
+Linux (tools/build_dawn_linux.sh). macOS makes the Windows game: `--dawn-from <the Windows release zip>`. The Quest
 part comes from tools/quest-kit, or with `--quest-kit-from` from a release for another system. Otherwise only files
 git would track go in, so nothing ignored (disc images, translated code, fonts, tools) can end up in the archive.
 """
@@ -38,6 +39,9 @@ SOURCES = ["LICENSE", "THIRD-PARTY-NOTICES.md", "projects", "tools", "src/aurora
 GAME_DATA = {".rvz", ".iso", ".wbfs", ".wad", ".dol", ".elf", ".arc", ".carc", ".brres", ".szs"}
 DAWN_PARTS = ["abseil-cpp", "spirv-tools/src", "spirv-headers/src", "vulkan-headers/src", "vulkan-utility-libraries/src"]
 WINDOWS = sys.platform == "win32"
+LINUX = sys.platform == "linux"
+# As in src/builder/core/src/native.rs.
+DAWN = f"tools/dawn-linux-{platform.machine()}" if LINUX else "tools/dawn-vulkan"
 
 
 def run(*command, env=None, cwd=ROOT):
@@ -76,7 +80,13 @@ def copy_sources(kit):
 
 
 def copy_dawn(out):
-    source = ROOT / "tools" / "dawn-vulkan"
+    source = ROOT / DAWN
+    if LINUX:
+        # Built without this computer's paths, and with the licences.
+        if not (source / "aurora-dawn.json").is_file() or not (source / "licenses").is_dir():
+            sys.exit("Build Dawn first (tools/build_dawn_linux.sh)")
+        shutil.copytree(source, out)
+        return
     if not (source / "aurora-dawn.json").is_file():
         sys.exit("Build Dawn first (tools/build_dawn_vulkan.ps1), or pass --dawn-from with the Windows release zip")
     shutil.copytree(source, out)
@@ -187,8 +197,10 @@ def readme(version, dev=None):
     name = "ViiSportsBuilder.exe" if WINDOWS else "ViiSportsBuilder"
     needs = """  - 64-bit Windows 10 or 11, a Vulkan graphics card, about 10 GB of free space and an internet connection
   - the Visual C++ runtime: https://aka.ms/vs/17/release/vc_redist.x64.exe""" if WINDOWS else """  - about 10 GB of free space and an internet connection
-  - Wine or Proton to play: this makes the Windows version of the game
-  - on Linux: WebKitGTK 4.1 (libwebkit2gtk-4.1) and OpenSSL 3"""
+  - Ubuntu 24.04 or a system as new (glibc 2.39), and a Vulkan graphics card
+  - WebKitGTK 4.1 (libwebkit2gtk-4.1) and OpenSSL 3
+  - g++ and some development packages: the Build page names the ones that are missing""" if LINUX else """  - about 10 GB of free space and an internet connection
+  - Wine to play: this makes the Windows version of the game"""
     title = f"{version}, dev build of commit {dev}. Not a release: it may not work." if dev else f"{version} (public beta)"
     return f"""ViiSports Builder {title}
 
@@ -217,7 +229,7 @@ The game is in the ViiSportsResort folder and needs nothing else here: move it w
 ViiSportsQuest.apk. They contain Nintendo's game. The kit/build and kit/tools/portable-tools folders are only needed to build again.
 
 Licence: GPL-3.0 (LICENSE.txt). The sources are in the kit folder. Parts keep their own licences:
-kit/THIRD-PARTY-NOTICES.md, THIRD-PARTY.txt, kit/src/runtime/third_party, kit/src/aurora-main/LICENSE, kit/tools/dawn-vulkan/licenses,
+kit/THIRD-PARTY-NOTICES.md, THIRD-PARTY.txt, kit/src/runtime/third_party, kit/src/aurora-main/LICENSE, kit/{DAWN}/licenses,
 kit/tools/quest-kit/licenses. .NET and YamlDotNet, in
 the translator, are under the MIT licence.
 
@@ -266,6 +278,8 @@ def main():
     parser.add_argument("--quest-kit-from", type=Path, metavar="ZIP", help="take the Quest part from a Windows release of the builder")
     parser.add_argument("--dev", metavar="COMMIT", help="mark it as a dev build of this commit, in the file name and README.txt")
     options = parser.parse_args()
+    if options.dawn_from and LINUX:
+        parser.error("--dawn-from has the Windows Dawn; the Linux game needs tools/build_dawn_linux.sh")
     if options.dev and not re.fullmatch(r"[0-9a-f]{7,40}", options.dev):
         parser.error("--dev needs a commit hash")
     version = project_version()
@@ -281,7 +295,7 @@ def main():
     copy_sources(kit)
     (kit / "builder-kit.txt").write_text(version + "\n")
     print("== Dawn", flush=True)
-    dawn = kit / "tools" / "dawn-vulkan"
+    dawn = kit / DAWN
     dawn_from_release(options.dawn_from, dawn) if options.dawn_from else copy_dawn(dawn)
     print("== Quest", flush=True)
     copy_quest_kit(options.quest_kit_from, kit / "tools/quest-kit")

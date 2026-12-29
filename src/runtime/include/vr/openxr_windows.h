@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-// Pure-Vulkan Windows OpenXR backend wrapper (zero D3D12).
+// Pure-Vulkan PC OpenXR backend wrapper (zero D3D12), for Windows and desktop Linux.
 #include "vr/openxr_vulkan_win32.h"
 #include <memory>
 

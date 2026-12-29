@@ -24,7 +24,7 @@ export default defineConfig({
             { text: "Desktop builder", link: "/guide/builder" },
             { text: "Sports", link: "/sports/" },
             { text: "Technical", link: "/technical/" },
-            { text: "0.1.0 beta", link: "/about/changelog" },
+            { text: "0.1.1 beta", link: "/about/changelog" },
         ],
         socialLinks: [{ icon: "github", link: "https://github.com/meponderR/ViiSportsResort" }],
         sidebar: [

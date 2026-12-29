@@ -4,8 +4,28 @@
 #include "../stereo.hpp"
 #include "../stereo_overlay.hpp"
 #include "gpu.hpp"
-#if defined(_WIN32) && defined(WEBGPU_DAWN) && defined(DAWN_ENABLE_BACKEND_VULKAN)
+// Desktop Linux links a Dawn built with Aurora's patches (AURORA_DAWN_VULKAN is its ABI version) and
+// calls its entry points directly; Windows looks them up in the DLL.
+#if defined(__linux__) && !defined(__ANDROID__) && defined(AURORA_DAWN_VULKAN)
+#define AURORA_LINKED_PC_VULKAN 1
+#endif
+#if (defined(_WIN32) || defined(AURORA_LINKED_PC_VULKAN)) && defined(WEBGPU_DAWN) && defined(DAWN_ENABLE_BACKEND_VULKAN)
+#if defined(_WIN32)
 #include <windows.h>
+#else
+static_assert(AURORA_DAWN_VULKAN == AURORA_DAWN_VULKAN_ABI,
+              "the linked Dawn's Aurora Vulkan ABI differs from aurora/dawn_vulkan_abi.h");
+extern "C" {
+uint32_t AuroraDawnVulkanVersion();
+int AuroraDawnVulkanConfigure(const AuroraDawnVulkanHooks* hooks);
+int AuroraDawnVulkanGetHandles(void* device, AuroraDawnVulkanHandles* out);
+void* AuroraDawnVulkanWrap(void* device, const void* textureDescriptor, uint64_t image);
+int AuroraDawnVulkanRelease(void* device, void* const* textures, uint32_t count);
+void* AuroraDawnVulkanLock(void* device);
+void AuroraDawnVulkanUnlock(void* guard);
+int AuroraDawnVulkanDrain(void* device);
+}
+#endif
 #include <algorithm>
 #include <array>
 #include <memory>
@@ -23,6 +43,16 @@ struct Api {
   AuroraDawnVulkanUnlockFn unlock = nullptr;
   AuroraDawnVulkanDrainFn drain = nullptr;
   bool Load() {
+#if !defined(_WIN32)
+    if (AuroraDawnVulkanVersion() != AURORA_DAWN_VULKAN_ABI) return false;
+    configure = AuroraDawnVulkanConfigure;
+    handles = AuroraDawnVulkanGetHandles;
+    wrap = AuroraDawnVulkanWrap;
+    release = AuroraDawnVulkanRelease;
+    lock = AuroraDawnVulkanLock;
+    unlock = AuroraDawnVulkanUnlock;
+    drain = AuroraDawnVulkanDrain;
+#else
     HMODULE module = GetModuleHandleW(L"webgpu_dawn.dll");
     if (!module) return false;
     auto version = reinterpret_cast<AuroraDawnVulkanVersionFn>(GetProcAddress(module, "AuroraDawnVulkanVersion"));
@@ -36,6 +66,7 @@ struct Api {
     LOAD(unlock, AuroraDawnVulkanUnlockFn, "AuroraDawnVulkanUnlock");
     LOAD(drain, AuroraDawnVulkanDrainFn, "AuroraDawnVulkanDrain");
 #undef LOAD
+#endif
     return true;
   }
 } api;
@@ -221,7 +252,7 @@ void* aurora_vulkan_win32_lock_queue() {
 }
 void aurora_vulkan_win32_unlock_queue(void* guard) { aurora::vulkan_win32::api.unlock(guard); }
 #else
-// C ABI stubs keep the runtime's OpenXR integration linkable on Windows GX
+// C ABI stubs keep the runtime's OpenXR integration linkable on Windows and Linux GX
 // builds whose Dawn has no Vulkan backend; the backend then reports that the
 // bridge is unavailable and the game falls back to the desktop renderer.
 bool aurora_vulkan_win32_configure(const AuroraDawnVulkanHooks*) { return false; }

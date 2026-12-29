@@ -146,7 +146,8 @@ TranslationOptions WithProjectFrontEndPolicy(
     };
 string? translateModInputCacheDirectory = null;
 // translate-mod reads the same (large) base metadata from several places.
-var baseMetadataCache = new Dictionary<string, BaseTranslationOutputMetadata>(StringComparer.OrdinalIgnoreCase);
+// The type is written out because the .NET 8 compiler takes a var here as nullable.
+Dictionary<string, BaseTranslationOutputMetadata> baseMetadataCache = new(StringComparer.OrdinalIgnoreCase);
 BaseTranslationOutputMetadata ReadBaseMetadataCached(string path)
 {
     var fullPath = Path.GetFullPath(path);

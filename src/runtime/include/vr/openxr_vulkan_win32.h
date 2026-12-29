@@ -2,7 +2,7 @@
 
 #pragma once
 
-#if defined(MKW_ENABLE_OPENXR) && defined(_WIN32)
+#if defined(MKW_ENABLE_OPENXR) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))
 
 #include "vr/openxr_backend.h"
 #include "vr/openxr_runtime.h"
@@ -26,7 +26,8 @@ struct OpenXRWindowsVulkanGraphicsRequirements {
     XrVersion max_api_version = 0;
 };
 
-// Same-device Dawn/OpenXR Vulkan backend.
+// Same-device Dawn/OpenXR Vulkan backend for PC headsets: Windows, and desktop Linux since
+// 2026-12-29. The names keep "Windows" from when it was the only one.
 //
 // Startup is deliberately split in two. QueryGraphicsRequirements() runs
 // after OpenXRRuntime::Initialize() but before aurora_initialize(), allowing
@@ -117,4 +118,4 @@ private:
 
 } // namespace mkw::vr
 
-#endif // defined(MKW_ENABLE_OPENXR) && defined(_WIN32)
+#endif // defined(MKW_ENABLE_OPENXR) && (defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)))

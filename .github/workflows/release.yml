@@ -1,4 +1,5 @@
-# Makes the Windows package of the desktop builder, with everything compiled that does not need the game.
+# Makes the packages of the desktop builder for Windows and Linux (x64 and arm64), with everything compiled that does
+# not need the game.
 # No game data is used: the Quest part is built with an empty stand-in for the game (tools/quest_kit.py).
 #
 #   A push to main, or by hand (Run workflow): a dev build, named after its commit and kept for 30 days as an
@@ -35,7 +36,7 @@ env:
   RUSTUP_TOOLCHAIN: 1.91.0  # rust-version in src/builder/Cargo.toml
 
 jobs:
-  package:
+  windows:
     # Has the Visual Studio 2022 that tools/build_dawn_vulkan.ps1 asks for, and the Android SDK with NDK 29.0.14206865
     # and CMake 4.1.2. windows-latest has a newer Visual Studio.
     runs-on: windows-2022
@@ -119,9 +120,105 @@ jobs:
           compression-level: 0
           retention-days: 30
 
+  linux:
+    # The Quest part of the package is the one that the Windows job made.
+    needs: windows
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64, name: linux-x64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64, name: linux-arm64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the development packages
+        run: |
+          sudo apt-get update
+          # What Tauri needs, then what Dawn and the game need (src/builder/core/src/native.rs).
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev libxdo-dev \
+            g++ pkg-config libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev libegl-dev libgl-dev libpulse-dev \
+            libasound2-dev libdbus-1-dev libudev-dev
+
+      - name: Set up Rust
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Download the build tools
+        working-directory: src/builder
+        run: |
+          cargo run --locked -p viisports-core --example tools
+          for folder in llvm-mingw/bin Ninja CMake/bin; do
+            echo "$GITHUB_WORKSPACE/tools/portable-tools/$folder" >> "$GITHUB_PATH"
+          done
+
+      - name: Look for Dawn in the cache
+        id: dawn
+        uses: actions/cache/restore@v6
+        with:
+          path: tools/dawn-linux-${{ matrix.arch }}
+          key: dawn-${{ matrix.name }}-${{ hashFiles('tools/build_dawn_linux.sh', 'src/builder/core/src/tools.rs', 'src/aurora-main/patches/dawn/**') }}
+
+      - name: Build Dawn
+        if: steps.dawn.outputs.cache-hit != 'true'
+        run: |
+          bash tools/build_dawn_linux.sh
+          rm -rf build/dawn-linux-work
+
+      - name: Keep Dawn in the cache
+        if: steps.dawn.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: tools/dawn-linux-${{ matrix.arch }}
+          key: ${{ steps.dawn.outputs.cache-primary-key }}
+
+      # Not a playable game: shows that all of our own code compiles and links here. Not in the package.
+      - name: Compile the game's program with an empty stand-in for the game
+        run: |
+          generated=$(cd tools && python3 -c "import quest_kit; print(quest_kit.stand_in())")
+          cmake -S src/runtime -B build/linux-check -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+            "-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld -Wl,--unresolved-symbols=ignore-all" \
+            "-DMKW_GENERATED_DIR=$generated" "-DMKW_TRANSLATED_SHARD_MANIFEST=$generated/build_shards/shards.cmake" \
+            "-DFETCHCONTENT_SOURCE_DIR_DAWN_PREBUILT=$PWD/tools/dawn-linux-${{ matrix.arch }}" -DMKW_BUILD_TESTS=OFF
+          cmake --build build/linux-check --target WiiCompiled
+          file build/linux-check/ViiSportsResort
+          rm -rf build/linux-check build/quest-kit
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ViiSportsBuilder-win-x64
+          path: build/windows
+
+      - name: Package
+        run: |
+          options=(--quest-kit-from build/windows/ViiSportsBuilder-*-win-x64.zip)
+          if [[ "$GITHUB_REF_TYPE" != tag ]]; then
+            options+=(--dev "${GITHUB_SHA::7}")
+          fi
+          python3 tools/package_builder.py "${options[@]}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ViiSportsBuilder-${{ matrix.name }}
+          path: build/release/ViiSportsBuilder-*-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
   draft:
     if: github.ref_type == 'tag'
-    needs: package
+    needs: [windows, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -133,7 +230,8 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: ViiSportsBuilder-win-x64
+          pattern: ViiSportsBuilder-*
+          merge-multiple: true
 
       - name: Make a draft release
         env:
@@ -151,5 +249,6 @@ jobs:
             sha256sum ViiSportsBuilder-*
             echo '```'
           } > notes.md
+          ls ViiSportsBuilder-*-win-x64.zip ViiSportsBuilder-*-linux-x64.tar.gz ViiSportsBuilder-*-linux-arm64.tar.gz
           gh release create "$GITHUB_REF_NAME" ViiSportsBuilder-* --draft --verify-tag \
             --title "ViiSports Resort ${GITHUB_REF_NAME#v} (public beta)" --notes-file notes.md

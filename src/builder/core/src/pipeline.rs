@@ -1,5 +1,6 @@
 //! The steps of docs/guide/building.md.
 use crate::config::write_atomic;
+use crate::native;
 use crate::process::{self, find_on_path, Cancel, Log};
 use crate::quest::{adb, android_sdk, Headset};
 use crate::workspace::slashes;
@@ -79,7 +80,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
     path.metadata().ok()?.modified().ok()
 }
 
-const CONFIGURED_WITH: &str = "build/win-vulkan/builder-setup.txt";
+const CONFIGURED_WITH: &str = "builder-setup.txt";
 
 macro_rules! args {
     ($($arg:expr),* $(,)?) => { [$(OsString::from($arg)),*] };
@@ -99,6 +100,15 @@ impl Pipeline<'_> {
 
     fn jobs(&self) -> usize {
         if (1..=128).contains(&self.options.jobs) { self.options.jobs } else { default_jobs() }
+    }
+
+    /// A file in the folder that the game is compiled in.
+    fn compiled(&self, file: &str) -> PathBuf {
+        self.ws.at(native::BUILD).join(file)
+    }
+
+    fn dawn(&self) -> PathBuf {
+        self.ws.at(native::DAWN).join("aurora-dawn.json")
     }
 
     fn quest(&self) -> bool {
@@ -130,16 +140,16 @@ impl Pipeline<'_> {
         add("tools", "Download the build tools", self.missing_tools().is_empty() && !self.needs_ndk());
         add("extract", "Extract the disc", has("build/extracted/sys/main.dol"));
         let us_text = self.has_us_text();
-        let current = |file: &str, wanted: String| fs::read_to_string(ws.at(file)).is_ok_and(|t| t == wanted);
+        let current = |file: PathBuf, wanted: String| fs::read_to_string(file).is_ok_and(|t| t == wanted);
         if us_text || !o.us_disc.is_empty() {
             add("us-text", "Add the American text", us_text
-                && (!has(us_text::KEPT_FILE) || current(us_text::REVISION_FILE, us_text::revision())));
+                && (!has(us_text::KEPT_FILE) || current(ws.at(us_text::REVISION_FILE), us_text::revision())));
         }
         // A released builder comes with these two.
         if !ws.is_kit {
-            if cfg!(windows) {
+            if native::NATIVE {
                 // The Quest Dawn build reuses the source tree of the Windows one, so that is only needed with it.
-                add("dawn", "Build Dawn (Vulkan)", has("tools/dawn-vulkan/aurora-dawn.json")
+                add("dawn", "Build Dawn (Vulkan)", self.dawn().is_file()
                     || self.quest() && has("tools/dawn-quest/aurora-dawn.json"));
             }
             add("translator", "Build the translator", ws.translator().is_file());
@@ -159,7 +169,8 @@ impl Pipeline<'_> {
         } else {
             add("shards", "Prepare the code", has("build/generated/build_shards/shards.cmake")
                 && has("build/generated/data_sections_init.cpp") && self.configured());
-            add("configure", "Set up the compiler", self.configured() && (!has(CONFIGURED_WITH) || current(CONFIGURED_WITH, self.configured_with())));
+            add("configure", "Set up the compiler", self.configured() && (!self.compiled(CONFIGURED_WITH).is_file()
+                || current(self.compiled(CONFIGURED_WITH), self.configured_with())));
             add("build", "Compile the game", false);
         }
         steps
@@ -182,8 +193,9 @@ impl Pipeline<'_> {
             }
             "extract" => self.extract(log, cancel),
             "us-text" => self.add_us_text(log, cancel),
+            "dawn" if native::LINUX => exec(Path::new("bash"), &args![ws.at("tools/build_dawn_linux.sh"), "--jobs", jobs]),
             "dawn" => script("tools/build_dawn_vulkan.ps1", &args!["-Jobs", jobs]),
-            "translator" => exec(Path::new("dotnet"), &args!["build", "src/translator/Translator.sln", "-c", "Release"]),
+            "translator" => exec(Path::new("dotnet"), &args!["build", "src/translator/src/Translator.Cli", "-c", "Release"]),
             "translate" => {
                 check_main_dol(&ws.extracted())?;
                 exec(&ws.translator(), &args!["translate-recursive", "0x80006310", "--project", "projects/wsr/recomp.yml",
@@ -198,7 +210,7 @@ impl Pipeline<'_> {
             "build" => {
                 // Again, because the native functions decide what is left out of the shards.
                 self.emit_shards(log, cancel)?;
-                exec(&ws.at(tools::CMAKE), &args!["--build", "build/win-vulkan", "--target", "WiiCompiled", "-j", jobs])?;
+                exec(&ws.at(tools::CMAKE), &args!["--build", native::BUILD, "--target", "WiiCompiled", "-j", jobs])?;
                 stage::stage(ws, log, cancel)?;
                 if self.options.smoke_test { stage::smoke_test(ws, log, cancel)? }
                 Ok(())
@@ -315,44 +327,48 @@ impl Pipeline<'_> {
 
     // CMake, the shard list and the game data use full paths, so they are only good for the folder they were made in.
     fn configured_here(&self) -> bool {
-        let Ok(cache) = fs::read_to_string(self.ws.at("build/win-vulkan/CMakeCache.txt")) else { return false };
+        let Ok(cache) = fs::read_to_string(self.compiled("CMakeCache.txt")) else { return false };
         let here = self.ws.cmake_path("src/runtime");
         cache.lines().find_map(|l| l.strip_prefix("CMAKE_HOME_DIRECTORY:INTERNAL="))
             .is_some_and(|p| if cfg!(windows) { p.eq_ignore_ascii_case(&here) } else { p == here })
     }
 
     fn configured(&self) -> bool {
-        self.configured_here() && self.ws.at("build/win-vulkan/build.ninja").is_file()
+        self.configured_here() && self.compiled("build.ninja").is_file()
     }
 
     /// What another version of the builder may change about the setup of the compiler.
     fn configured_with(&self) -> String {
         let args: Vec<_> = self.configure_args().iter().map(|a| a.to_string_lossy().into_owned()).collect();
         // Another Dawn also needs its DLL in the build folder.
-        args.join("\n") + "\n" + &tools::sha256_file(&self.ws.at("tools/dawn-vulkan/aurora-dawn.json")).unwrap_or_default()
+        args.join("\n") + "\n" + &tools::sha256_file(&self.dawn()).unwrap_or_default()
     }
 
     fn configure(&self, log: Log, cancel: &Cancel) -> Result<()> {
         let ws = self.ws;
-        if ws.at("build/win-vulkan/CMakeCache.txt").is_file() && !self.configured_here() {
+        if self.compiled("CMakeCache.txt").is_file() && !self.configured_here() {
             log("This folder was moved since the last build: compiling again from the start.");
-            fs::remove_dir_all(ws.at("build/win-vulkan"))?;
+            fs::remove_dir_all(ws.at(native::BUILD))?;
         }
         let mut args = self.configure_args();
         args.push(format!("-DMKW_TRANSLATED_COMPILE_JOBS={}", self.jobs()).into());
         self.exec(&ws.at(tools::CMAKE), &args, log, cancel)?;
-        Ok(fs::write(ws.at(CONFIGURED_WITH), self.configured_with())?)
+        Ok(fs::write(self.compiled(CONFIGURED_WITH), self.configured_with())?)
     }
 
     fn configure_args(&self) -> Vec<OsString> {
         let ws = self.ws;
-        let mut args = args!["-S", "src/runtime", "-B", "build/win-vulkan", "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+        let mut args = args!["-S", "src/runtime", "-B", native::BUILD, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
             "-DMKW_GENERATED_DIR=".to_owned() + &ws.cmake_path("build/generated"),
             "-DMKW_TRANSLATED_SHARD_MANIFEST=".to_owned() + &ws.cmake_path("build/generated/build_shards/shards.cmake"),
-            "-DFETCHCONTENT_SOURCE_DIR_DAWN_PREBUILT=".to_owned() + &ws.cmake_path("tools/dawn-vulkan"),
+            "-DFETCHCONTENT_SOURCE_DIR_DAWN_PREBUILT=".to_owned() + &ws.cmake_path(native::DAWN),
             "-DMKW_BUILD_TESTS=OFF"].to_vec();
-        if cfg!(windows) {
+        if native::NATIVE {
             args.extend(args!["-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++"]);
+            if native::LINUX {
+                // Its own linker, so that is not needed from the system.
+                args.extend(args!["-DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld"]);
+            }
         } else {
             // The same compiler release makes the same Windows program from here.
             args.extend(args!["-DCMAKE_SYSTEM_NAME=Windows", "-DCMAKE_SYSTEM_PROCESSOR=AMD64",
@@ -409,10 +425,11 @@ impl Pipeline<'_> {
         if !ws.is_kit {
             let dotnet = find_on_path("dotnet");
             add("dotnet", ".NET SDK", dotnet.is_some(), false, "Builds the translator".into());
-            if cfg!(windows) {
-                add("python", "Python", find_on_path("python").is_some(), false, "Builds Dawn".into());
+            if native::NATIVE {
+                let python = if native::LINUX { "python3" } else { "python" };
+                add("python", "Python", find_on_path(python).is_some(), false, "Builds Dawn".into());
             } else {
-                add("dawn", "Dawn for Windows", ws.at("tools/dawn-vulkan/aurora-dawn.json").is_file(), false,
+                add("dawn", "Dawn for Windows", self.dawn().is_file(), false,
                     "Copy tools/dawn-vulkan from a Windows release's kit".into());
             }
         }
@@ -445,10 +462,12 @@ impl Pipeline<'_> {
             let ok = stage::MSVC_RUNTIME.iter().all(|f| system.join(f).is_file());
             add("vcredist", "Visual C++ runtime", ok, false,
                 if ok { "Installed" } else { "Get it from aka.ms/vs/17/release/vc_redist.x64.exe" }.into());
+        } else if native::LINUX {
+            let missing = native::missing_packages();
+            add("packages", "Development packages", missing.is_none(), false, missing.unwrap_or("Installed".into()));
         } else {
             let wine = launcher::wine();
-            add("wine", "Wine", wine.is_some(), true, wine.map_or("Starts the game from here; Steam's Proton works too".into(),
-                |w| w.display().to_string()));
+            add("wine", "Wine", wine.is_some(), true, wine.map_or("Starts the game from here".into(), |w| w.display().to_string()));
         }
         if !self.configured() {
             space(&mut list);

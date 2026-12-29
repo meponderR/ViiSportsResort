@@ -91,7 +91,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(AMD64|amd64|x86_64|X86_64)$" AND
 endif()
 
 # At the top of the runtime log. The same as in src/builder/Cargo.toml.
-set(MKW_SETUP_VERSION "0.1.0")
+set(MKW_SETUP_VERSION "0.1.1")
 
 option(MKW_PLATFORM_TESTS_ONLY "Build host-platform tests without graphics dependencies or game assets" OFF)
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/HostLibraries.cmake")
@@ -292,6 +292,10 @@ else()
             set(AURORA_SDL3_PROVIDER vendor CACHE STRING "" FORCE)
         endif()
     endif()
+    if(MKW_PLATFORM_LINUX)
+        # tools/build_dawn_linux.sh. Aurora would build its own Dawn when cross-compiling (cmake/linux-aarch64.cmake).
+        set(AURORA_DAWN_PROVIDER package CACHE STRING "")
+    endif()
     if(MKW_PLATFORM_VISIONOS)
         # No dawn-build release exists for visionOS, and the ios-arm64 package is
         # a Mach-O built for the iOS platform, which the visionOS linker refuses.
@@ -418,7 +422,7 @@ if(MKW_PLATFORM_VISIONOS)
     add_compile_definitions(MKW_PLATFORM_VISIONOS=1)
 endif()
 
-if(MKW_PLATFORM_WINDOWS AND MKW_ENABLE_OPENXR)
+if((MKW_PLATFORM_WINDOWS OR MKW_PLATFORM_LINUX) AND MKW_ENABLE_OPENXR)
     include(FetchContent)
     FetchContent_Declare(vulkan_headers
         URL "https://github.com/KhronosGroup/Vulkan-Headers/archive/015e25c3c91b70eb1a754d36fb14c4ba6ad9b0b9.tar.gz"

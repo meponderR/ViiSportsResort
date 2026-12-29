@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/public/branding/banner.svg" alt="ViiSports Resort" width="720"></p>
 
-# ViiSports Resort · public beta 0.1.0
+# ViiSports Resort · public beta 0.1.1
 
 > [!WARNING]
 > **This project is entirely written by AI**, directed and headset-tested by one person, **meponder**. No human has reviewed
@@ -15,7 +15,8 @@ sword, club, paddle or ball. It is a native Vulkan and OpenXR program made by st
 
 ## Quick start
 
-The **desktop builder** is a Windows app that makes the game from your disc image and starts it.
+The **desktop builder** makes the game from your disc image and starts it. These steps are for Windows. For Linux, which nobody has
+played in a real headset yet, see [Linux](https://meponderr.github.io/ViiSportsResort/guide/builder#linux).
 
 1. Download `ViiSportsBuilder-<version>-win-x64.zip` from the [latest release](https://github.com/meponderR/ViiSportsResort/releases/latest).
 2. Unpack it anywhere you can write to and start `ViiSportsBuilder.exe`.

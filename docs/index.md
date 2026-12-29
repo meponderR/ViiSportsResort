@@ -3,7 +3,7 @@ layout: home
 hero:
   name: ViiSports Resort
   text: Wii Sports Resort, recompiled for VR
-  tagline: Public beta 0.1.0. An unofficial VR port with tracked motion controls for PC VR and Quest. Written entirely by AI.
+  tagline: Public beta 0.1.1. An unofficial VR port with tracked motion controls for PC VR and Quest. Written entirely by AI.
   image:
     src: /branding/mark.svg
     alt: ViiSports Resort logo

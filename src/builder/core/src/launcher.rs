@@ -1,4 +1,5 @@
 use crate::mii_db::MiiDatabase;
+use crate::native;
 use crate::pipeline::{missing_fonts, FONT_NAMES};
 use crate::process::{command, find_on_path};
 use crate::Workspace;
@@ -10,25 +11,25 @@ use std::process::{Child, Command, Stdio};
 /// In the game folder: the version it was built from.
 pub const VERSION_FILE: &str = "game-version.txt";
 
-/// What starts a Windows program here: nothing on Windows, Wine elsewhere.
+/// What starts the game where it is not a program of this system.
 pub fn wine() -> Option<PathBuf> {
     std::env::var_os("VIISPORTS_WINE").map(PathBuf::from).or_else(|| find_on_path("wine"))
 }
 
 pub fn can_start_games() -> bool {
-    cfg!(windows) || wine().is_some()
+    native::NATIVE || wine().is_some()
 }
 
 pub fn game_command(ws: &Workspace) -> Result<Command> {
-    let mut start = if cfg!(windows) {
+    let mut start = if native::NATIVE {
         command(ws.game_exe())
     } else {
         let mut start = command(wine().context("Wine was not found.")?);
         start.arg(ws.game_exe());
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut start, 0);
         start
     };
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut start, 0);
     start.current_dir(ws.game_out()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     Ok(start)
 }
@@ -38,7 +39,7 @@ pub fn is_built(ws: &Workspace) -> bool {
 }
 
 /// The version the game was built from, if it is not this builder's. Empty if it is from before versions were noted.
-/// Not for a clone, where tools/build.ps1 builds without noting it.
+/// Not for a clone, where tools/build.ps1 or tools/build.sh builds without noting it.
 pub fn other_version(ws: &Workspace) -> Option<String> {
     noted_version(ws, is_built(ws), &ws.game_out().join(VERSION_FILE))
 }
@@ -68,8 +69,7 @@ pub fn setup_problem(ws: &Workspace) -> Option<String> {
         return Some(format!("{what} first: {}.", fonts.join(", ")));
     }
     if !can_start_games() {
-        return Some("The game is a Windows program. Install Wine to start it from here, or add ViiSportsResort.exe to \
-            Steam and run it with Proton.".into());
+        return Some("The game is a Windows program. Install Wine to start it from here.".into());
     }
     None
 }

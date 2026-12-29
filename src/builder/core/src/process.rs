@@ -148,7 +148,7 @@ pub fn find_on_path(name: &str) -> Option<PathBuf> {
     folders.iter().map(|d| d.join(&file)).find(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
 }
 
-// Linux cuts process names to 15 characters, which is just "ViiSportsResort" under Wine.
+// Linux cuts process names to 15 characters, which is just "ViiSportsResort".
 fn is_game(process: &sysinfo::Process) -> bool {
     process.name().to_string_lossy().trim_end_matches(".exe") == "ViiSportsResort"
 }

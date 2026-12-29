@@ -20,6 +20,15 @@ The code behind every [opinionated change](/sports/), by sport. Functions are in
 | The desktop window takes the headset view's shape | `request_mirror_window_aspect` (`aurora.cpp`), `apply_requested_aspect` (`window.cpp`) |
 | Recording mode: a 16:9 picture of one eye, optionally steadied, without the panels | `finish_immersive_eye`, `draw_mirror_eye` (`aurora.cpp`), `stereo_recording.cpp` / `.hpp`; settings in `runtime_config.h`, `ApplyVrRecordingMode` (`settings_overlay.cpp`) |
 
+## Platforms
+
+| Part | Where |
+|---|---|
+| OpenXR and Vulkan on the PC, Windows and Linux | `openxr_vulkan_win32.cpp`, `openxr_integration.cpp`, `openxr_windows.h` |
+| Dawn's Vulkan device made through the OpenXR runtime | `vulkan_win32_interop.cpp` (in `src/aurora-main/lib/webgpu/`) |
+| Linux builds | `tools/build.sh`, `tools/build_dawn_linux.sh`, `src/runtime/cmake/linux-aarch64.cmake` |
+| The native Linux game in the builder | `native.rs`, `pipeline.rs`, `launcher.rs` (in `src/builder/core/src/`) |
+
 ## Swordplay
 
 In `wsr_vr_swordplay.cpp`, with the rig in `wsr_vr_swordplay.h`; `MkwVRFirstPersonGetAnchor` is in `wsr_vr_policy.cpp`, the `WsrSwf...` hooks are in `wsr_vr_culling.cpp`.

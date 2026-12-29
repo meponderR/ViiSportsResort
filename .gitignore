@@ -33,6 +33,7 @@ portable.txt
 # Local toolchains and prebuilt binaries (fetched or built by tools/*.ps1).
 /tools/portable-tools/
 /tools/bin/
+/tools/dawn-linux-*/
 /tools/dawn-quest/
 /tools/dawn-vulkan/
 /tools/quest-kit/

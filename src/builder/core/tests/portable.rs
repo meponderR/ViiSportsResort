@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use viisports_core::config::GameConfig;
 use viisports_core::miis::Miis;
+use viisports_core::native::{BUILD, GAME_EXE};
 use viisports_core::pipeline::{install_fonts, BuildOptions, Pipeline};
 use viisports_core::process::{self, Cancel, Cancelled};
 use viisports_core::tools::{self, BuildTool};
@@ -61,10 +62,10 @@ fn the_game_folder_can_be_changed_and_is_remembered() {
     let temp = Folder::new();
     let mut ws = temp.kit();
     let again = || Workspace::find(&temp.at("App")).unwrap().game_out();
-    temp.put("App/ViiSportsResort/ViiSportsResort.exe", "old");
+    temp.put(&format!("App/ViiSportsResort/{GAME_EXE}"), "old");
 
     // A moved game.
-    temp.put("Moved/ViiSportsResort.exe", "");
+    temp.put(&format!("Moved/{GAME_EXE}"), "");
     ws.set_game_folder(Some(&temp.at("Moved"))).unwrap();
     assert_eq!((ws.game_out(), again()), (temp.at("Moved"), temp.at("Moved")));
     assert!(launcher::is_built(&ws));
@@ -98,7 +99,7 @@ fn the_game_folder_can_be_changed_and_is_remembered() {
     ws.set_game_folder(Some(&temp.at("App"))).unwrap();
     assert_eq!(ws.game_out(), ws.usual_game_out());
     assert!(!temp.at("App/game-folder.txt").exists());
-    assert_eq!(fs::read_to_string(temp.at("App/ViiSportsResort/ViiSportsResort.exe")).unwrap(), "old");
+    assert_eq!(fs::read_to_string(temp.at(&format!("App/ViiSportsResort/{GAME_EXE}"))).unwrap(), "old");
 }
 
 #[test]
@@ -177,11 +178,11 @@ fn a_config_that_names_the_extracted_disc_uses_the_staged_one() {
 fn a_moved_folder_is_configured_again() {
     let temp = Folder::new();
     let ws = temp.kit();
-    temp.put("App/kit/build/win-vulkan/build.ninja", "");
+    temp.put(&format!("App/kit/{BUILD}/build.ninja"), "");
     temp.put("App/kit/build/generated/build_shards/shards.cmake", "");
     temp.put("App/kit/build/generated/data_sections_init.cpp", "");
     let done = |id| steps(&ws).iter().find(|s| s.id == id).unwrap().done;
-    let cache = |home: &str| temp.put("App/kit/build/win-vulkan/CMakeCache.txt", &format!("CMAKE_HOME_DIRECTORY:INTERNAL={home}\n"));
+    let cache = |home: &str| temp.put(&format!("App/kit/{BUILD}/CMakeCache.txt"), &format!("CMAKE_HOME_DIRECTORY:INTERNAL={home}\n"));
     cache(&ws.cmake_path("src/runtime"));
     assert!(done("configure") && done("shards"));
     cache("D:/old/kit/src/runtime");
@@ -193,13 +194,13 @@ fn the_launcher_says_what_is_missing() {
     let temp = Folder::new();
     let ws = temp.kit();
     assert!(launcher::problem(&ws).unwrap().contains("not built"));
-    temp.put("App/ViiSportsResort/ViiSportsResort.exe", "");
+    temp.put(&format!("App/ViiSportsResort/{GAME_EXE}"), "");
     assert!(launcher::problem(&ws).unwrap().contains("disc"));
     temp.put("App/ViiSportsResort/disc/sys/fst.bin", "");
     assert!(launcher::problem(&ws).unwrap().contains("font_western.bin"));
     install_fonts(&ws, &[temp.put("a/font_western.bin", "x"), temp.put("a/FONT_JAPANESE.BIN", "x")]).unwrap();
-    // Without Wine, that is what is missing on other systems.
-    let expect = |text: &str| assert!(launcher::problem(&ws).is_none_or(|p| p.contains(text) || !cfg!(windows) && p.contains("Wine")), "{text}");
+    // Without Wine, that is what is missing where the game is not a program of the system.
+    let expect = |text: &str| assert!(launcher::problem(&ws).is_none_or(|p| p.contains(text) || !viisports_core::native::NATIVE && p.contains("Wine")), "{text}");
     assert!(launcher::problem(&ws).is_some());
     expect("Mii");
     Miis { ws: &ws, quest: false }.quick("Me", false, 0).unwrap();
@@ -322,7 +323,7 @@ fn a_tool_is_downloaded_again_only_in_another_version() {
         ("tools/portable-tools/llvm-mingw/bin/clang.exe", "tools/portable-tools/llvm-mingw", true)] {
         let temp = Folder::new();
         let ws = temp.kit();
-        let made = temp.put("App/kit/build/win-vulkan/a.obj", "");
+        let made = temp.put(&format!("App/kit/{BUILD}/a.obj"), "");
         let install = |tool: &BuildTool| tools::install(&ws, vec![tool.clone()], &|_| {}, &Cancel::default());
         let (first, server) = tool_version("one", proof, folder);
         install(&first).unwrap();
@@ -357,10 +358,10 @@ fn steps_run_again_only_if_what_they_depend_on_changed() {
     let temp = Folder::new();
     let ws = temp.kit();
     let done = |id| steps(&ws).iter().find(|s| s.id == id).unwrap().done;
-    temp.put("App/kit/build/win-vulkan/build.ninja", "");
-    temp.put("App/kit/build/win-vulkan/CMakeCache.txt", &format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", ws.cmake_path("src/runtime")));
+    temp.put(&format!("App/kit/{BUILD}/build.ninja"), "");
+    temp.put(&format!("App/kit/{BUILD}/CMakeCache.txt"), &format!("CMAKE_HOME_DIRECTORY:INTERNAL={}\n", ws.cmake_path("src/runtime")));
     assert!(done("configure"));
-    temp.put("App/kit/build/win-vulkan/builder-setup.txt", "other options");
+    temp.put(&format!("App/kit/{BUILD}/builder-setup.txt"), "other options");
     assert!(!done("configure"));
 
     temp.put("App/kit/build/extracted/text_us/EN/Message/message.carc", "x");

@@ -4440,7 +4440,7 @@ Crowd heads: run base_1798021009 logs `efbCopy=1` on all 48 face loads; not conf
 - **Port:** the WPF builder is replaced by `src/builder/core` (no window, tests, `--example build`) and `src/builder/app` (Tauri 2, UI in plain HTML/CSS/JS). The build steps, Mii database format and folder layout are the same. `core/src/stage.rs` mirrors the staging in `tools/build.ps1`.
 - **Library versions:** `resolver = "3"` with `rust-version = "1.91"` keeps Cargo on Tauri versions that Rust 1.91 can build; newer ones need 1.92 or later.
 - **Mii editor frame:** it is served from its own origin (`miieditor` scheme). wry adds initialization scripts to sub-frames on Windows even when they are meant for the main frame only, so Tauri's `invoke` and its key exist in the frame. The frame's content policy blocks the request, and `page_only` in `app/src/main.rs` refuses any command whose `Origin` is the editor. Both were tested; the second with the content policy bypassed.
-- **Other systems (untested):** Linux and macOS cross-compile the Windows game with the same LLVM-MinGW release. For that, two `#include <Windows.h>` became `<windows.h>` (`settings_overlay.cpp`, `OSMemory.cpp`), because MinGW's header has a lowercase name.
+- **Other systems (untested; Linux has its own game since 2026-12-29):** Linux and macOS cross-compile the Windows game with the same LLVM-MinGW release. For that, two `#include <Windows.h>` became `<windows.h>` (`settings_overlay.cpp`, `OSMemory.cpp`), because MinGW's header has a lowercase name.
 
 ## VR only, and the Mii editor without Node.js (2026-12-23)
 
@@ -5549,3 +5549,36 @@ User: "Add an update checker if the releases is newer than launcher", then "Can 
   `UpdateRumble`, which passes on the game's rumble only in Wii Remote mode.
 - **Headset check on PC (user: "That feels better honestly"):** switched to Wii Remote at 23:50, then Table Tennis and Golf
   (base_1798350600). The default stays. **Not checked:** Wii Remote mode on the Quest, and in the other sports.
+
+## Native Linux builds (2026-12-29)
+
+- **User:** "Can we add a Linux x64 and arm 64 build?"; "You have wsl to test running."; "Make sure the builder can run on Linux as well".
+- **Runtime:** `openxr_vulkan_win32.cpp` and `openxr_integration.cpp` serve desktop Linux too (`XR_KHR_vulkan_enable2`; the clock is
+  `XR_KHR_convert_timespec_time`). Dawn is linked statically, so `vulkan_win32_interop.cpp` calls the `AuroraDawnVulkan*` functions directly.
+- **Dawn:** `tools/build_dawn_linux.sh`, the same revision and patches as on Windows, into `tools/dawn-linux-<arch>`. Aurora builds its own
+  Dawn when cross-compiling, so `src/runtime/CMakeLists.txt` sets `AURORA_DAWN_PROVIDER` to `package` on Linux.
+- **Compiler:** LLVM-MinGW's clang on Linux makes native programs by default, with the system's libstdc++ and its own `ld.lld`
+  (`-fuse-ld=lld`). The builder therefore downloads the same tools as elsewhere.
+- **Builder:** `native.rs`. On Linux it makes and starts `ViiSportsResort` (folder `build/linux-vulkan`); Wine is only used on macOS.
+- **Fresh clones:** the builder and the docs built `Translator.sln`, whose test project cannot compile here (see "Translator tests" above).
+  They now build `Translator.Cli` alone.
+- **Checked, x86_64** (WSL, Ubuntu 24.04, software Vulkan): `cargo test --workspace`, the builder's window, and its whole pipeline from the
+  disc image to the smoke test (Dawn was built separately, with the same script and tools). In VR with Monado's simulated headset: the
+  session reached FOCUSED, the title scene (2) was immersive and the mirror window showed it.
+- **Checked, arm64:** cross-compiled with Ubuntu's clang 18 against a debootstrap root. Under qemu with software Vulkan it started, drew and
+  reached scene 0, and was still running after 75 s. That is far too slow to show more. libpng runs the C compiler with `CMAKE_C_FLAGS` only,
+  so `linux-aarch64.cmake` puts the target there too. The builder was not run on arm64.
+- **A builder test fails while the game runs** (`the_launcher_says_what_is_missing`): Miis cannot be changed then. Not a fault.
+- **Checked, Windows:** build, smoke test (base_1798576056) and builder tests, after the shared changes.
+- **Not checked:** a real headset, a real graphics driver, controllers, sound, Vulkan multiview (llvmpipe has none here), other
+  distributions.
+
+## Release 0.1.1 with Linux packages (2026-12-29)
+
+- **User:** "Bump code to 0.1.1, push, check actions status, and publish. Make sure actions build both Linux versions".
+- `release.yml` has a `linux` job for x86_64 (`ubuntu-24.04`) and arm64 (`ubuntu-24.04-arm`), both native. It builds Dawn with the builder's own
+  tools, then compiles and links `WiiCompiled` with the empty stand-in of `quest_kit.py` (`--unresolved-symbols=ignore-all`), so a platform
+  break in our code shows without the game. That program is thrown away.
+- The Quest part comes from the zip of the Windows job (`--quest-kit-from`), so the Linux jobs wait for it.
+- The packages are linked against glibc 2.39 (Ubuntu 24.04).
+- `versionCode` of the Quest app is now 2. It must go up with every release.
