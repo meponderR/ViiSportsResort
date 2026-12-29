@@ -121,6 +121,7 @@ void AdvanceDeterministicFrame();
 uint32_t CurrentFrame() noexcept;
 uint64_t GetVirtualTimeBaseOriginTicks() noexcept;
 uint64_t GetVirtualTimeBaseTicks() noexcept;
+uint64_t GetVirtualTimeBaseTicksWithSubTick() noexcept;
 uint64_t GetVirtualMicroseconds() noexcept;
 int64_t GetVirtualUtcSeconds() noexcept;
 

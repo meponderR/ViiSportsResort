@@ -89,7 +89,7 @@ uint64_t GetTimeBase() {
     // both peers observe identical ticks for identical guest instruction
     // streams. Offline single-player keeps the wall-clock time base below.
     if (mkw::netplay::IsDeterministicClockActive()) {
-        return mkw::netplay::GetVirtualTimeBaseTicks();
+        return mkw::netplay::GetVirtualTimeBaseTicksWithSubTick();
     }
     const auto elapsed = std::chrono::steady_clock::now() - g_timeBaseStart;
     const auto nanoseconds =

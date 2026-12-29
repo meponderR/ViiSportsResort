@@ -97,6 +97,8 @@ struct HelloPayload {
     uint64_t settingSize = 0;
     uint64_t rflHash = 0;
     uint64_t rflSize = 0;
+    uint64_t saveHash = 0;
+    uint64_t saveSize = 0;
     uint32_t playerCount = 0;
     uint32_t inputDelayFrames = 0;
     uint32_t localIndex = 0;
@@ -204,6 +206,7 @@ std::atomic<uint32_t> g_frame{0};
 std::atomic<uint32_t> g_frameRateHz{60};
 std::atomic<uint64_t> g_originTicks{0};
 std::atomic<uint64_t> g_virtualTicks{0};
+std::atomic<uint64_t> g_virtualSubTicks{0};
 std::atomic<uint64_t> g_virtualMicroseconds{0};
 std::atomic<uint64_t> g_rtcEpochSeconds{1767225600ULL};
 std::atomic<uint64_t> g_lastSyncHash{0};
@@ -725,12 +728,16 @@ bool SendInputBundle(const std::array<NetPlayerInput, kBundleFrames>& entries, u
     return SendPacket(PacketType::InputBundle, latestFrame, 0, payload.data(), payload.size());
 }
 
-std::array<SyncFile, 2> MakeSyncFiles(const std::filesystem::path& nandRoot) {
-    std::array<SyncFile, 2> files{};
+constexpr uint32_t kSyncFileCount = 3u;
+
+std::array<SyncFile, kSyncFileCount> MakeSyncFiles(const std::filesystem::path& nandRoot) {
+    std::array<SyncFile, kSyncFileCount> files{};
     files[0].name = "setting.txt";
     files[0].relativePath = std::filesystem::path("title") / "00000001" / "00000002" / "data" / "setting.txt";
     files[1].name = "RFL_DB.dat";
     files[1].relativePath = std::filesystem::path("shared2") / "menu" / "FaceLib" / "RFL_DB.dat";
+    files[2].name = "Sports2.dat";
+    files[2].relativePath = std::filesystem::path("title") / "00010004" / "525a5450" / "data" / "Sports2.dat";
     for (auto& file : files) {
         file.hostPath = nandRoot / file.relativePath;
         file.hash = Fnv1aFile(file.hostPath, file.size, file.exists);
@@ -738,7 +745,7 @@ std::array<SyncFile, 2> MakeSyncFiles(const std::filesystem::path& nandRoot) {
     return files;
 }
 
-HelloPayload MakeHelloPayload(const std::array<SyncFile, 2>& files, uint32_t needsMask) {
+HelloPayload MakeHelloPayload(const std::array<SyncFile, kSyncFileCount>& files, uint32_t needsMask) {
     HelloPayload payload{};
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -752,6 +759,8 @@ HelloPayload MakeHelloPayload(const std::array<SyncFile, 2>& files, uint32_t nee
     payload.settingSize = files[0].size;
     payload.rflHash = files[1].hash;
     payload.rflSize = files[1].size;
+    payload.saveHash = files[2].hash;
+    payload.saveSize = files[2].size;
     payload.needsMask = needsMask;
     return payload;
 }
@@ -780,15 +789,16 @@ void AdoptNegotiatedConfig(const HelloPayload& payload) {
     }
 }
 
-bool SendHelloPacket(PacketType type, const std::array<SyncFile, 2>& files, uint32_t needsMask) {
+bool SendHelloPacket(PacketType type, const std::array<SyncFile, kSyncFileCount>& files, uint32_t needsMask) {
     const HelloPayload payload = MakeHelloPayload(files, needsMask);
     return SendPacket(type, 0, 0, &payload, sizeof(payload));
 }
 
-void LogHandshakeComplete(const std::array<SyncFile, 2>& files) {
+void LogHandshakeComplete(const std::array<SyncFile, kSyncFileCount>& files) {
     std::fprintf(stderr,
                  "[netplay] handshake complete role=%s rtc=%llu players=%u delay=%u "
-                 "setting_hash=0x%016llx setting_size=%llu rfl_hash=0x%016llx rfl_size=%llu\n",
+                 "setting_hash=0x%016llx setting_size=%llu rfl_hash=0x%016llx rfl_size=%llu "
+                 "save_hash=0x%016llx save_size=%llu\n",
                  g_config.role == Role::Host ? "host" : "client",
                  static_cast<unsigned long long>(g_rtcEpochSeconds.load(std::memory_order_relaxed)),
                  static_cast<unsigned>(g_playerCount.load(std::memory_order_relaxed)),
@@ -796,11 +806,13 @@ void LogHandshakeComplete(const std::array<SyncFile, 2>& files) {
                  static_cast<unsigned long long>(files[0].hash),
                  static_cast<unsigned long long>(files[0].size),
                  static_cast<unsigned long long>(files[1].hash),
-                 static_cast<unsigned long long>(files[1].size));
+                 static_cast<unsigned long long>(files[1].size),
+                 static_cast<unsigned long long>(files[2].hash),
+                 static_cast<unsigned long long>(files[2].size));
     std::fflush(stderr);
 }
 
-bool StreamFileHost(uint32_t fileId, const SyncFile& info, const std::array<SyncFile, 2>& files,
+bool StreamFileHost(uint32_t fileId, const SyncFile& info, const std::array<SyncFile, kSyncFileCount>& files,
                     uint32_t needsMask) {
     for (int attempt = 0; attempt < 3; ++attempt) {
         std::vector<uint8_t> bytes;
@@ -922,7 +934,7 @@ bool StreamFileHost(uint32_t fileId, const SyncFile& info, const std::array<Sync
     return false;
 }
 
-bool HostHandshake(const std::array<SyncFile, 2>& files) {
+bool HostHandshake(const std::array<SyncFile, kSyncFileCount>& files) {
     const auto deadline = Clock::now() + kHandshakeTimeout;
     uint32_t needsMask = 0;
     bool haveHello = false;
@@ -942,6 +954,10 @@ bool HostHandshake(const std::array<SyncFile, 2>& files) {
                 if (files[1].exists && (clientHello.rflHash != files[1].hash ||
                                         clientHello.rflSize != files[1].size)) {
                     needsMask |= 1u << 1;
+                }
+                if (files[2].exists && (clientHello.saveHash != files[2].hash ||
+                                        clientHello.saveSize != files[2].size)) {
+                    needsMask |= 1u << 2;
                 }
                 if (clientHello.localIndex < kMaxPlayers) {
                     g_remoteSlot.store(static_cast<uint8_t>(clientHello.localIndex),
@@ -963,7 +979,7 @@ bool HostHandshake(const std::array<SyncFile, 2>& files) {
                      static_cast<unsigned>(g_config.local_port));
         return false;
     }
-    for (uint32_t fileId = 0; fileId < 2; ++fileId) {
+    for (uint32_t fileId = 0; fileId < kSyncFileCount; ++fileId) {
         if ((needsMask & (1u << fileId)) == 0) {
             continue;
         }
@@ -1144,7 +1160,7 @@ struct CompletedFile {
     uint64_t size = 0;
 };
 
-bool ClientHandshake(std::array<SyncFile, 2> files) {
+bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
     const auto deadline = Clock::now() + kHandshakeTimeout;
     auto nextHello = Clock::now();
     uint32_t needsMask = 0;
@@ -1180,7 +1196,7 @@ bool ClientHandshake(std::array<SyncFile, 2> files) {
         return false;
     }
     std::vector<CompletedFile> completed;
-    for (uint32_t fileId = 0; fileId < 2; ++fileId) {
+    for (uint32_t fileId = 0; fileId < kSyncFileCount; ++fileId) {
         if ((needsMask & (1u << fileId)) == 0) {
             continue;
         }
@@ -1293,6 +1309,7 @@ bool Initialize(const Config& config) {
         g_rtcEpochSeconds.store(rtc, std::memory_order_relaxed);
         g_originTicks.store(origin, std::memory_order_relaxed);
         g_virtualTicks.store(origin, std::memory_order_relaxed);
+        g_virtualSubTicks.store(0, std::memory_order_relaxed);
         g_virtualMicroseconds.store(0, std::memory_order_relaxed);
         g_lastSyncHash.store(0, std::memory_order_relaxed);
         g_desyncCount.store(0, std::memory_order_relaxed);
@@ -1408,7 +1425,7 @@ bool PerformHandshakeAndSyncNand(const std::filesystem::path& nandRoot) {
         std::fprintf(stderr, "[netplay] handshake failed: empty NAND root\n");
         return false;
     }
-    const std::array<SyncFile, 2> files = MakeSyncFiles(nandRoot);
+    const std::array<SyncFile, kSyncFileCount> files = MakeSyncFiles(nandRoot);
     const bool ok = (role == Role::Host) ? HostHandshake(files) : ClientHandshake(files);
     if (ok) {
         g_connected.store(true, std::memory_order_relaxed);
@@ -1469,6 +1486,17 @@ uint64_t GetVirtualTimeBaseOriginTicks() noexcept {
 
 uint64_t GetVirtualTimeBaseTicks() noexcept {
     return g_virtualTicks.load(std::memory_order_relaxed);
+}
+
+uint64_t GetVirtualTimeBaseTicksWithSubTick() noexcept {
+    // Advance deterministically on every guest mftb/OSGetTick read within the
+    // current frame (clamped below 1 frame) so OSGetTick()-seeded loops like
+    // RFL::iUpdateMiddleDBRandom_ generate unique, bit-identical values on both
+    // peers instead of spinning forever on a frozen tick.
+    const uint64_t base = g_virtualTicks.load(std::memory_order_relaxed);
+    const uint64_t cap = std::max<uint64_t>(1u, TicksPerFrame() - 1u);
+    const uint64_t sub = g_virtualSubTicks.fetch_add(37u, std::memory_order_relaxed) % cap;
+    return base + sub;
 }
 
 uint64_t GetVirtualMicroseconds() noexcept {
@@ -1592,6 +1620,7 @@ void AdvanceDeterministicFrame() {
         }
     }
     g_virtualTicks.fetch_add(TicksPerFrame(), std::memory_order_relaxed);
+    g_virtualSubTicks.store(0, std::memory_order_relaxed);
     g_virtualMicroseconds.fetch_add(MicrosecondsPerFrame(), std::memory_order_relaxed);
     g_frame.store(frame + 1, std::memory_order_relaxed);
 }

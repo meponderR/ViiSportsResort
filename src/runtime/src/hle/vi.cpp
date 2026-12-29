@@ -715,7 +715,9 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         // but free-running late frames matches the previous pacer and keeps a
         // heavy scene at e.g. 50 fps instead of hard 30.
         const uint32_t retracesElapsed = retraceCount - s_lastPacedRetraceCount;
-        paceThisFrame = retracesElapsed == 0;
+        // In deterministic/netplay mode, VIWaitForRetrace / lockstep already
+        // paces to 60 Hz; adding a second pace wait at GXCopyDisp halves FPS to 30.
+        paceThisFrame = !mkw::netplay::IsDeterministicClockActive() && (retracesElapsed == 0);
         s_lastPacedRetraceCount = retraceCount;
         // aurora_report_producer_paced needs a different signal than the pace-wait above: the guest
         // self-paces via VIWaitForRetrace, so one retrace per produced frame is the healthy locked-60
