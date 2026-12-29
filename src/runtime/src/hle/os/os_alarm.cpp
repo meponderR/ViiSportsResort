@@ -477,15 +477,41 @@ extern "C" uint32_t RFLiIsWorking_HLE_80100890()
     const uint32_t kRflManagerPtrAddr = MKW_GADDR(806F4D48);
     constexpr uint32_t kWorkingFlagOffset = 0x1b20u;
 
+    uint32_t working = 0;
     try {
         const uint32_t managerBase = ::Memory::Read32(kRflManagerPtrAddr);
         if (managerBase == 0) {
             return 0;
         }
-        return ::Memory::Read32(managerBase + kWorkingFlagOffset);
+        working = ::Memory::Read32(managerBase + kWorkingFlagOffset);
     } catch (const ::Memory::AccessViolation& e) {
         LogMemoryError(RT_TAG_OS, "RFLiIsWorking", e);
         return 0;
     }
+
+    // In deterministic/netplay mode, RFLInitRes spins on RFLiIsWorking without
+    // yielding to VIWaitForRetrace. If the working flag is still set because the
+    // virtual clock hasn't reached the RFL alarm's fireTime yet, advance one
+    // deterministic frame so both peers fire alarmCheckCb_ on the exact same
+    // virtual tick instead of spinning forever.
+    if (working != 0 && mkw::netplay::IsDeterministicClockActive()) {
+        mkw::netplay::AdvanceDeterministicFrame();
+        IncrementSchedulerDisableCount();
+        try {
+            ProcessAlarmQueue(cpu, 64);
+        } catch (...) {
+            DecrementSchedulerDisableCount();
+            throw;
+        }
+        DecrementSchedulerDisableCount();
+        try {
+            const uint32_t managerBase = ::Memory::Read32(kRflManagerPtrAddr);
+            working = (managerBase != 0) ? ::Memory::Read32(managerBase + kWorkingFlagOffset) : 0;
+        } catch (const ::Memory::AccessViolation& e) {
+            LogMemoryError(RT_TAG_OS, "RFLiIsWorking", e);
+            return 0;
+        }
+    }
+    return working;
 }
 PPC_NATIVE_OVERRIDE(80100890, RFLiIsWorking_HLE_80100890, uint32_t, (), ());

@@ -288,6 +288,7 @@ uint32_t ExtractTvFormat(uint32_t tvMode) {
 
 // Re-entry guard to prevent AdvanceRetrace calling itself via OSWakeupThread -> SelectThread
 static std::atomic<bool> s_inAdvanceRetrace{false};
+static std::atomic<uint32_t> s_detScanlineStep{0};
 
 // Set while VI_HLE_PresentFrame runs its seal/pace/pre-warm sequence. Guest callbacks
 // serviced during that window (pace-loop alarms, GX timing polls) still see the stale
@@ -309,6 +310,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
     // callback for this boundary runs. It sits after the re-entry guard so a
     // suppressed (re-entrant) call never counts as a frame.
     if (mkw::netplay::IsDeterministicClockActive()) {
+        s_detScanlineStep.store(0u, std::memory_order_relaxed);
         mkw::netplay::AdvanceDeterministicFrame();
     }
     
@@ -1013,7 +1015,9 @@ extern "C" void VIGetNextFrameBuffer_HLE_80058240(CpuContext* ctx)
         fb = g_vi.pendingNextFrameBuffer;
     }
     ViSetR3(ctx, fb);
-    VI_HLE_PollRetrace(ctx);
+    if (!mkw::netplay::IsDeterministicClockActive()) {
+        VI_HLE_PollRetrace(ctx);
+    }
 }
 PPC_NATIVE_OVERRIDE_VOID(80058240, VIGetNextFrameBuffer_HLE_80058240, (CpuContext* ctx), (ctx));
 
@@ -1039,7 +1043,9 @@ extern "C" void VIGetRetraceCount_HLE_800582d0(CpuContext* ctx)
         count = g_vi.retraceCount;
     }
     ViSetR3(ctx, count);
-    VI_HLE_PollRetrace(ctx);
+    if (!mkw::netplay::IsDeterministicClockActive()) {
+        VI_HLE_PollRetrace(ctx);
+    }
 }
 PPC_NATIVE_OVERRIDE_VOID(800582D0, VIGetRetraceCount_HLE_800582d0, (CpuContext* ctx), (ctx));
 
@@ -1052,7 +1058,9 @@ extern "C" void VIGetNextField_HLE_801babac(CpuContext* ctx)
         fieldOdd = g_vi.fieldOdd;
     }
     ViSetR3(ctx, fieldOdd ? 1 : 0);
-    VI_HLE_PollRetrace(ctx);
+    if (!mkw::netplay::IsDeterministicClockActive()) {
+        VI_HLE_PollRetrace(ctx);
+    }
 }
 #if 0 // WSR-UNMAPPED: MKW 0x801BABAC has no WSR match
 WSR_UNMAPPED_OVERRIDE_VOID(801BABAC, VIGetNextField_HLE_801babac, (CpuContext* ctx), (ctx));
@@ -1060,11 +1068,18 @@ WSR_UNMAPPED_OVERRIDE_VOID(801BABAC, VIGetNextField_HLE_801babac, (CpuContext* c
 
 extern "C" void VIGetCurrentLine_HLE_800582e0(CpuContext* ctx)
 {
-    // Deterministic mode: the scanline position is a fixed phase (line 0 of
-    // the frame) instead of a steady_clock fraction of the wall-clock
-    // retrace interval, which would differ between peers.
+    // Deterministic mode: advance scanline deterministically on each poll within
+    // the frame (reset to 0 at AdvanceRetrace) so spin-waits on VIGetCurrentLine
+    // never hang while remaining 100% identical across peers.
     if (mkw::netplay::IsDeterministicClockActive()) {
-        ViSetR3(ctx, 0);
+        uint32_t height = 480;
+        {
+            std::lock_guard<std::mutex> lock(g_viMutex);
+            height = g_vi.renderHeight ? g_vi.renderHeight : 480;
+        }
+        const uint32_t step = s_detScanlineStep.fetch_add(1u, std::memory_order_relaxed);
+        const uint32_t line = (step * 32u) % height;
+        ViSetR3(ctx, line);
         return;
     }
     uint32_t height = 480;

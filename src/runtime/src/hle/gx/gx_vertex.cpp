@@ -1,5 +1,6 @@
 // gx_vertex.cpp - Vertex Descriptor and Attribute Functions
 #include "gx_internal.h"
+#include "netplay/wsr_netplay.h"
 #include "gx_stream_common.h"
 #include "fiber_manager.h"
 #include "guest_interrupt_context.h"
@@ -274,6 +275,9 @@ thread_local bool g_inGxBeginOrFifo = false;
 thread_local std::chrono::steady_clock::time_point g_nextDeferredTimingPoll{};
 
 void ServiceDeferredTimingDuringGxWork() {
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        return;
+    }
     if (g_inGxBeginOrFifo) {
         return;
     }

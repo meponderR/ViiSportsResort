@@ -70,9 +70,11 @@ void ClearOutstandingPark(uint32_t threadPtr)
 // therefore exactly comparing virtual timebase ticks, with no wall-clock input.
 static std::chrono::steady_clock::time_point VirtualTicksToTimePoint(uint64_t virtualTicks)
 {
+    const uint64_t origin = mkw::netplay::GetVirtualTimeBaseOriginTicks();
+    const uint64_t relTicks = (virtualTicks >= origin) ? (virtualTicks - origin) : 0u;
     return std::chrono::steady_clock::time_point(
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-            TimeBaseContract::TicksToDuration(virtualTicks)));
+            TimeBaseContract::TicksToDuration(relTicks)));
 }
 
 void ScheduleSleepTimer(uint32_t threadPtr, uint64_t ticks)

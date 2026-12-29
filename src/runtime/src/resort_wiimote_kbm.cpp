@@ -589,11 +589,12 @@ void ProcessMotionPlus(Sample& s, uint32_t channel = 0);
 
 uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& xr, double dt, uint32_t chan) {
     Remote& r = CurrentRemote();
-    // Single-player headset/scene policy (WsrVR*) describes the wearer's own view, so in
-    // netplay it applies only to the local slot; remote slots step the pure synchronized
-    // input. Offline (netplay off) the local slot is channel 0, as before.
+    // Single-player headset/scene policy (WsrVR*) reads local headset state that
+    // differs between peers. In netplay, disable asymmetric local-only mutations
+    // inside StepOpenXR so both peers produce bit-identical KPAD state for every
+    // channel 0..3; offline, channel 0 keeps full local policy.
     const bool netplay = mkw::netplay::IsNetplayEnabled();
-    const bool localPolicy = netplay ? chan == static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex()) : chan == 0;
+    const bool localPolicy = !netplay && (chan == 0);
     if (!r.openxrActive) {
         r.openxrActive = true;
         if (r.tilting) {
@@ -608,8 +609,13 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
         r.openxrRefYaw = 0.0;
         if (!r.openxrAnnounced) {
             r.openxrAnnounced = true;
-            std::fprintf(stderr,
-                         "[wiimote] OpenXR 6DoF Touch Controllers active on channel %u (Direct 6DoF pose + velocity)\n", chan);
+            if (netplay) {
+                std::fprintf(stderr,
+                             "[wiimote] netplay synchronized Wii Remote + MotionPlus active on channel %u\n", chan);
+            } else {
+                std::fprintf(stderr,
+                             "[wiimote] OpenXR 6DoF Touch Controllers active on channel %u (Direct 6DoF pose + velocity)\n", chan);
+            }
         }
     }
 
@@ -1242,10 +1248,9 @@ uint32_t Step(uint32_t maxSamples, uint32_t chan) {
         const mkw::vr::OpenXRWiiRemoteSample xrSync = XrFromNet(netIn);
         return StepOpenXR(maxSamples, xrSync, dt, chan);
     }
-    // Lockstep pipeline not filled yet: the local slot steps its live capture, a remote
-    // slot steps a neutral sample until its first synchronized input arrives.
-    if (isLocal && haveXrLive) return StepOpenXR(maxSamples, xrLive, dt, chan);
-    if (isLocal && haveHostLive) return StepFromHost(maxSamples, dt, chan, hostLive);
+    // Lockstep pipeline not filled yet (first input_delay_frames): BOTH local and
+    // remote slots MUST step the exact same neutral sample through StepOpenXR so
+    // Host and Client stay bit-identical from frame 0.
     const mkw::vr::OpenXRWiiRemoteSample neutral{};
     return StepOpenXR(maxSamples, neutral, dt, chan);
 }
