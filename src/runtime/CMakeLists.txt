@@ -530,6 +530,7 @@ set_source_files_properties(src/vr/openxr_vulkan_win32.cpp PROPERTIES SKIP_UNITY
 set_source_files_properties(src/vr/openxr_vulkan_direct.cpp PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 set_source_files_properties(
     src/resort_wsr_boot.cpp
+    src/netplay/wsr_netplay.cpp
     src/resort_ipl_rom.cpp
     src/resort_sensor_bar.cpp
     src/resort_gx_breakpt.cpp
@@ -603,6 +604,16 @@ if(MKW_BUILD_TESTS)
     # The VR camera, input, policy and OpenXR contracts; they need the vendored
     # toml11 and the OpenXR loader target configured above.
     include("${CMAKE_CURRENT_LIST_DIR}/cmake/VrTests.cmake")
+endif()
+
+# src/netplay/wsr_netplay.cpp is picked up by the src/*.cpp glob above and opts
+# out of unity builds (its winsock2/POSIX socket headers stay isolated to
+# that TU). Product targets already link ws2_32 explicitly
+# (cmake/PublicProducts.cmake); link it directory-wide here as well so every
+# later target - including the runtime archive export - resolves the UDP
+# symbols wsr_netplay.cpp needs on Windows.
+if(MKW_PLATFORM_WINDOWS)
+    link_libraries(ws2_32)
 endif()
 
 set(MKW_RUNTIME_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}")

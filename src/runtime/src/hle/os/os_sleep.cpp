@@ -18,6 +18,7 @@
 #include "timebase_contract.h"
 #include "runtime_log.h"
 #include "os_internal.h"
+#include "netplay/wsr_netplay.h"
 
 namespace OsHleInternal {
 std::mutex gSleepTimerMutex;
@@ -60,12 +61,31 @@ void ClearOutstandingPark(uint32_t threadPtr)
     gOutstandingParks.erase(threadPtr);
 }
 
+// SleepTimerEntry (os_internal.h) stores deadlines as steady_clock time_points.
+// In deterministic mode the mode is fixed at netplay Initialize(), before any
+// sleep timer is scheduled, so every entry is scheduled and compared in the
+// same clock: the deadline field then holds the virtual deadline encoded as a
+// time_point offset from the steady_clock epoch (virtual ticks -> duration).
+// Comparing against VirtualTicksToTimePoint(GetVirtualTimeBaseTicks()) is
+// therefore exactly comparing virtual timebase ticks, with no wall-clock input.
+static std::chrono::steady_clock::time_point VirtualTicksToTimePoint(uint64_t virtualTicks)
+{
+    return std::chrono::steady_clock::time_point(
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            TimeBaseContract::TicksToDuration(virtualTicks)));
+}
+
 void ScheduleSleepTimer(uint32_t threadPtr, uint64_t ticks)
 {
     using Clock = std::chrono::steady_clock;
 
     const auto duration = TimeBaseContract::TicksToDuration(ticks);
-    const auto deadline = Clock::now() + duration;
+    Clock::time_point deadline;
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        deadline = VirtualTicksToTimePoint(mkw::netplay::GetVirtualTimeBaseTicks() + ticks);
+    } else {
+        deadline = Clock::now() + duration;
+    }
 
     std::lock_guard<std::mutex> lock(gSleepTimerMutex);
     std::erase_if(gSleepTimers, [threadPtr](const SleepTimerEntry& entry) {
@@ -89,7 +109,10 @@ bool ProcessSleepTimers(CpuContext* cpu)
     bool processedAny = false;
     constexpr size_t kMaxTimersPerCall = 64;
     size_t processedCount = 0;
-    const auto now = Clock::now();
+    const bool deterministicClock = mkw::netplay::IsDeterministicClockActive();
+    const auto now = deterministicClock
+                         ? VirtualTicksToTimePoint(mkw::netplay::GetVirtualTimeBaseTicks())
+                         : Clock::now();
     while (processedCount < kMaxTimersPerCall) {
         SleepTimerEntry timer{0, {}};
         bool found = false;
@@ -162,7 +185,12 @@ bool ProcessSleepTimers(CpuContext* cpu)
     // executes on more than one host thread; the rest skip it.
     static std::atomic<Clock::rep> strandScanDueAt{0};
     auto strandScanClaim = strandScanDueAt.load(std::memory_order_relaxed);
+    // The 100ms wall-clock stranded-sleeper reconciler is disabled completely
+    // in deterministic mode: its wall-clock debounce would resume threads at
+    // host-dependent times and desync the peers. Short-circuit evaluation
+    // also keeps the CAS claim below from running in deterministic mode.
     const bool runStrandReconciler =
+        !deterministicClock &&
         now.time_since_epoch().count() >= strandScanClaim &&
         strandScanDueAt.compare_exchange_strong(
             strandScanClaim,

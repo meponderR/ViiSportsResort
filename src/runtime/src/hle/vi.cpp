@@ -18,6 +18,7 @@
 #include "vr/mkw_vr_policy.h"
 #include "vr/wsr_vr_scene.h"
 #include "vr/openxr_integration.h"
+#include "netplay/wsr_netplay.h"
 
 // gx_stubs.cpp: latches the frame's last GXDrawDone fence for [video] gx_overlap_frames.
 void GxDrawDoneFrameBoundary() noexcept;
@@ -179,6 +180,12 @@ std::chrono::microseconds IntervalForFormat(uint32_t tvFormat) {
     return tvFormat == 1 ? 20000us : 16666us;
 }
 
+// Deterministic virtual-clock frame rate for a VI TV format; mirrors
+// IntervalForFormat (PAL = 50 Hz, everything else = 60 Hz NTSC-ish).
+uint32_t VirtualFrameRateForFormat(uint32_t tvFormat) {
+    return tvFormat == 1 ? 50u : 60u;
+}
+
 // Shared busy-wait budget for deadline-precise sleeps (matches Aurora's
 // presenter spin window). Larger windows burn a core for no visible gain.
 constexpr std::chrono::microseconds kFinalSpinWindow{500};
@@ -295,6 +302,15 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
     if (s_inAdvanceRetrace.exchange(true)) {
         return;
     }
+
+    // Deterministic lockstep: exactly one virtual frame per VI retrace. This
+    // exchanges the UDP lockstep inputs for the upcoming frame and advances
+    // the virtual time base by exactly one frame, before any guest retrace
+    // callback for this boundary runs. It sits after the re-entry guard so a
+    // suppressed (re-entrant) call never counts as a frame.
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        mkw::netplay::AdvanceDeterministicFrame();
+    }
     
     uint32_t preCb = 0;
     uint32_t postCb = 0;
@@ -409,7 +425,17 @@ bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)
 {
     bool advancedAny = false;
 
-    for (int catchUpCount = 0; catchUpCount < maxToProcess; ++catchUpCount) {
+    // Deterministic lockstep: at most one retrace per call. The wall-clock
+    // due check below (and the host pacing in VI_HLE_PresentFrame /
+    // VIWaitForRetrace_HLE) is only a host speed limiter so the game runs at
+    // ~60 fps instead of uncapped; it must never skip guest-visible frames.
+    // The offline cap-8 catch-up would burst through retraces whose lockstep
+    // input exchange (AdvanceDeterministicFrame in AdvanceRetrace) has to
+    // happen exactly once per frame, in order.
+    const int effectiveMaxToProcess =
+        mkw::netplay::IsDeterministicClockActive() ? std::min(maxToProcess, 1) : maxToProcess;
+
+    for (int catchUpCount = 0; catchUpCount < effectiveMaxToProcess; ++catchUpCount) {
         Clock::time_point target;
         auto now = Clock::now();
         {
@@ -908,6 +934,11 @@ extern "C" void VIConfigure_HLE_80057680(CpuContext* ctx)
             renderMode.xfbHeight != 0 ? renderMode.xfbHeight : renderMode.efbHeight;
     }
 
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        const uint32_t hz = VirtualFrameRateForFormat(decodedTvFormat);
+        mkw::netplay::SetVirtualFrameRate(hz);
+    }
+
     ::VIConfigure(&renderMode);
 
     ViSetR3(ctx, 0);
@@ -1023,6 +1054,13 @@ WSR_UNMAPPED_OVERRIDE_VOID(801BABAC, VIGetNextField_HLE_801babac, (CpuContext* c
 
 extern "C" void VIGetCurrentLine_HLE_800582e0(CpuContext* ctx)
 {
+    // Deterministic mode: the scanline position is a fixed phase (line 0 of
+    // the frame) instead of a steady_clock fraction of the wall-clock
+    // retrace interval, which would differ between peers.
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        ViSetR3(ctx, 0);
+        return;
+    }
     uint32_t height = 480;
     std::chrono::microseconds interval{16666us};
     Clock::time_point last;

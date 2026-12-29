@@ -74,12 +74,17 @@ bool OpenXRWiiRemoteOwnsGamepad(uint32_t sdl_joystick_id) noexcept;
 bool OpenXRIsControllerGamepad(uint32_t sdl_joystick_id) noexcept;
 // Latest published sample; false before the first one or after withdrawal.
 bool OpenXRReadWiiRemote(OpenXRWiiRemoteSample& sample) noexcept;
-// WPADControlMotor for the emulated remote.
+// WPADControlMotor for the emulated remote. With netplay enabled this is
+// only called for the local slot; remote-slot rumble reaches the headset
+// through OpenXRWiiRemoteRumbleRequested() instead.
 void OpenXRSetWiiRemoteRumble(bool active) noexcept;
 
 // XR side.
 void OpenXRPublishWiiRemote(uint32_t sdl_joystick_id, const OpenXRWiiRemoteSample& sample) noexcept;
 void OpenXRWithdrawWiiRemote() noexcept;
+// True while the guest wants the controllers to vibrate: the local
+// OpenXRSetWiiRemoteRumble state, or (netplay only) the synchronized
+// per-slot rumble for this process's player slot.
 bool OpenXRWiiRemoteRumbleRequested() noexcept;
 
 // Host side: a pinch on the Vision Pro app's window (wii_remote::HostPointer).

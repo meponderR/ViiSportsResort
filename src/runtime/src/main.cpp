@@ -14,6 +14,7 @@
 #include <iostream>
 #include <array>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -74,6 +75,8 @@
 #include "fiber_manager.h"
 #include "hle_stubs.h"
 #include "runtime_config.h"
+#include "nand_path.h"
+#include "netplay/wsr_netplay.h"
 #include "runtime_log.h"
 #include "runtime_product.h"
 #include "recomp_mod_loader.h"
@@ -1502,6 +1505,16 @@ int RuntimeMain(int argc, char** argv) {
 #else
     InstallPosixMemoryFaultHandler();
 #endif
+    // --user-data must be applied before the transcript, Config.toml and the
+    // managed NAND resolve their directories, so that two processes on one PC
+    // (local netplay testing) each get their own Logs/Config/NAND. The full
+    // CLI parse inside the try block below validates it again.
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::string_view(argv[i]) == "--user-data") {
+            RuntimeConfigFile::SetUserDataDirOverride(RuntimeConfigFile::PathFromUtf8(argv[i + 1]));
+            break;
+        }
+    }
     InitializeProcessTranscript(argc, argv);
     std::signal(SIGABRT, AbortSignalHandler);
     // Install exit/terminate handlers to ensure we get crash info
@@ -1514,14 +1527,152 @@ int RuntimeMain(int argc, char** argv) {
                               [](const char* arg) { return std::string_view(arg) == "--smoke-test"; });
 
     try {
+        bool cliDeterministic = false;
+        bool sawNetplayHost = false;
+        bool sawNetplayClient = false;
+        std::optional<mkw::netplay::Role> cliNetplayRole;
+        std::optional<std::string> cliPeerHost;
+        std::optional<uint16_t> cliLocalPort;
+        std::optional<uint16_t> cliPeerPort;
+        std::optional<uint8_t> cliPlayerIndex;
+        std::optional<uint8_t> cliPlayerCount;
+        std::optional<uint32_t> cliInputDelay;
+        std::optional<uint32_t> cliDesyncInterval;
+        std::optional<std::filesystem::path> cliUserData;
+        const auto parseUint32 = [](const std::string& text, const char* option) -> uint32_t {
+            unsigned long value = 0;
+            try {
+                size_t pos = 0;
+                value = std::stoul(text, &pos);
+                if (pos != text.size()) {
+                    throw std::invalid_argument("trailing characters");
+                }
+            } catch (const std::exception&) {
+                throw std::invalid_argument(std::string("Invalid value '") + text + "' for " + option +
+                                            "; expected an unsigned integer.");
+            }
+            if (static_cast<uint64_t>(value) > 0xFFFFFFFFULL) {
+                throw std::invalid_argument(std::string("Value '") + text + "' for " + option +
+                                            " is out of range.");
+            }
+            return static_cast<uint32_t>(value);
+        };
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
-            if (arg != "--smoke-test") {
+            const auto requireValue = [&]() -> std::string {
+                if (i + 1 >= argc) {
+                    throw std::invalid_argument(std::string("Missing value for ") + std::string(arg) + ".");
+                }
+                return argv[++i];
+            };
+            if (arg == "--smoke-test") {
+                // Already recorded in g_smokeTest above.
+            } else if (arg == "--deterministic") {
+                cliDeterministic = true;
+            } else if (arg == "--netplay-host") {
+                sawNetplayHost = true;
+                cliNetplayRole = mkw::netplay::Role::Host;
+            } else if (arg == "--netplay-client") {
+                sawNetplayClient = true;
+                cliNetplayRole = mkw::netplay::Role::Client;
+                cliPeerHost = requireValue();
+            } else if (arg == "--netplay-port") {
+                const std::string text = requireValue();
+                const uint32_t value = parseUint32(text, "--netplay-port");
+                if (value < 1 || value > 65535) {
+                    throw std::invalid_argument("Value for --netplay-port out of range (1..65535): '" + text + "'");
+                }
+                cliLocalPort = static_cast<uint16_t>(value);
+            } else if (arg == "--netplay-peer-port") {
+                const std::string text = requireValue();
+                const uint32_t value = parseUint32(text, "--netplay-peer-port");
+                if (value < 1 || value > 65535) {
+                    throw std::invalid_argument("Value for --netplay-peer-port out of range (1..65535): '" + text + "'");
+                }
+                cliPeerPort = static_cast<uint16_t>(value);
+            } else if (arg == "--player-index") {
+                const std::string text = requireValue();
+                const uint32_t value = parseUint32(text, "--player-index");
+                if (value > 3) {
+                    throw std::invalid_argument("Value for --player-index out of range (0..3): '" + text + "'");
+                }
+                cliPlayerIndex = static_cast<uint8_t>(value);
+            } else if (arg == "--players") {
+                const std::string text = requireValue();
+                const uint32_t value = parseUint32(text, "--players");
+                if (value < 1 || value > 4) {
+                    throw std::invalid_argument("Value for --players out of range (1..4): '" + text + "'");
+                }
+                cliPlayerCount = static_cast<uint8_t>(value);
+            } else if (arg == "--input-delay") {
+                cliInputDelay = parseUint32(requireValue(), "--input-delay");
+            } else if (arg == "--desync-interval") {
+                cliDesyncInterval = parseUint32(requireValue(), "--desync-interval");
+            } else if (arg == "--user-data") {
+                cliUserData = RuntimeConfigFile::PathFromUtf8(requireValue());
+            } else {
                 throw std::invalid_argument(std::string("Unknown command-line option '") + argv[i] +
-                                            "'; the game runtime only accepts --smoke-test, use Config.toml through the installed host.");
+                                            "'; accepted options are --smoke-test, --deterministic, --netplay-host, "
+                                            "--netplay-client <ip>, --netplay-port <port>, --netplay-peer-port <port>, "
+                                            "--player-index <0..3>, --players <1..4>, --input-delay <frames>, "
+                                            "--desync-interval <frames> and --user-data <dir>; other settings come from Config.toml.");
             }
         }
+        if (sawNetplayHost && sawNetplayClient) {
+            throw std::invalid_argument("--netplay-host and --netplay-client are mutually exclusive.");
+        }
         RuntimeConfigFile::LogLoadedConfig();
+        {
+            // Netplay / deterministic-clock configuration: Config.toml [netplay]
+            // supplies the defaults, the CLI options above override them.
+            mkw::netplay::Config netplayConfig{};
+            mkw::netplay::Role netplayRole = mkw::netplay::Role::Off;
+            const std::string configRole = RuntimeConfigFile::NetplayRole("off");
+            if (configRole == "host") {
+                netplayRole = mkw::netplay::Role::Host;
+            } else if (configRole == "client") {
+                netplayRole = mkw::netplay::Role::Client;
+            }
+            if (cliNetplayRole) {
+                netplayRole = *cliNetplayRole;
+            }
+            netplayConfig.role = netplayRole;
+            netplayConfig.deterministic_clock =
+                cliDeterministic || RuntimeConfigFile::NetplayDeterministic(false);
+            netplayConfig.peer_host = cliPeerHost ? *cliPeerHost : RuntimeConfigFile::NetplayPeerHost();
+            const uint16_t defaultLocalPort = netplayRole == mkw::netplay::Role::Client ? 27889 : 27888;
+            const uint16_t defaultPeerPort = netplayRole == mkw::netplay::Role::Client ? 27888 : 27889;
+            netplayConfig.local_port =
+                cliLocalPort.value_or(RuntimeConfigFile::NetplayLocalPort(defaultLocalPort));
+            netplayConfig.peer_port =
+                cliPeerPort.value_or(RuntimeConfigFile::NetplayPeerPort(defaultPeerPort));
+            const uint8_t defaultPlayerIndex = netplayRole == mkw::netplay::Role::Client ? 1 : 0;
+            netplayConfig.local_player_index =
+                cliPlayerIndex.value_or(RuntimeConfigFile::NetplayPlayerIndex(defaultPlayerIndex));
+            const uint8_t defaultPlayerCount = netplayRole == mkw::netplay::Role::Off ? 1 : 2;
+            netplayConfig.player_count =
+                cliPlayerCount.value_or(RuntimeConfigFile::NetplayPlayerCount(defaultPlayerCount));
+            netplayConfig.input_delay_frames = cliInputDelay.value_or(RuntimeConfigFile::NetplayInputDelay(2));
+            netplayConfig.desync_check_interval =
+                cliDesyncInterval.value_or(RuntimeConfigFile::NetplayDesyncInterval(30));
+            if (cliUserData) {
+                netplayConfig.user_data_dir = RuntimeConfigFile::PathToUtf8(*cliUserData);
+            } else if (const auto& userDataOverride = RuntimeConfigFile::UserDataDirOverride()) {
+                netplayConfig.user_data_dir = RuntimeConfigFile::PathToUtf8(*userDataOverride);
+            }
+            if (!mkw::netplay::Initialize(netplayConfig)) {
+                throw std::runtime_error("[netplay] failed to initialize the UDP socket; see [netplay] logs above.");
+            }
+            if (netplayRole != mkw::netplay::Role::Off) {
+                // Discovering the NAND root creates the managed NAND and its
+                // setting.txt, which the handshake hashes and, if needed,
+                // streams from the host to the client before guest boot.
+                const std::filesystem::path nandRoot = RuntimeNandPath::DiscoverNandRootPath();
+                if (!mkw::netplay::PerformHandshakeAndSyncNand(nandRoot)) {
+                    throw std::runtime_error("[netplay] handshake / NAND sync failed; see [netplay] logs above.");
+                }
+            }
+        }
         if (RuntimeConfigFile::DiscordPresenceEnabled()) {
             DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), "Wii Sports Resort");
         }
@@ -1736,6 +1887,7 @@ int RuntimeMain(int argc, char** argv) {
         GxThread::Stop();
         mkw::vr::OpenXRShutdownBeforeAurora();
         aurora_shutdown();
+        mkw::netplay::Shutdown();
         DiscordPresence::Shutdown();
         SetRuntimeExitCodeImpl(0);
         ShutdownProcessTranscript();
@@ -1757,6 +1909,7 @@ int RuntimeMain(int argc, char** argv) {
         GxThread::Stop();
         mkw::vr::OpenXRShutdownBeforeAurora();
         aurora_shutdown();
+        mkw::netplay::Shutdown();
         DiscordPresence::Shutdown();
         ShutdownProcessTranscript();
         return 1;
@@ -1772,6 +1925,7 @@ int RuntimeMain(int argc, char** argv) {
         GxThread::Stop();
         mkw::vr::OpenXRShutdownBeforeAurora();
         aurora_shutdown();
+        mkw::netplay::Shutdown();
         DiscordPresence::Shutdown();
         ShutdownProcessTranscript();
         return 1;

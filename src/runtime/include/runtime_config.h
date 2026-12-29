@@ -138,6 +138,18 @@ struct RuntimeUserConfig {
     std::optional<bool> steamInputOverride;
     std::optional<uint32_t> steamInputAppId;
     std::optional<bool> networkEnabled;
+    // [netplay] lockstep session settings. --netplay-host / --netplay-client on the
+    // command line override role/peer, and the other --netplay-* / --player-* /
+    // --input-delay / --desync-interval options override the rest.
+    std::optional<std::string> netplayRole;
+    std::optional<std::string> netplayPeerHost;
+    std::optional<uint32_t> netplayLocalPort;
+    std::optional<uint32_t> netplayPeerPort;
+    std::optional<uint32_t> netplayPlayerIndex;
+    std::optional<uint32_t> netplayPlayerCount;
+    std::optional<uint32_t> netplayInputDelay;
+    std::optional<uint32_t> netplayDesyncInterval;
+    std::optional<bool> netplayDeterministic;
     std::optional<bool> discordPresenceEnabled;
     std::optional<bool> gameUsText;
     // The application ID of the Discord application.
@@ -467,7 +479,33 @@ inline const std::optional<std::filesystem::path>& PortableRootDirectory() {
     return root;
 }
 
+// --user-data <dir> override: when set (before anything resolves paths), every
+// piece of runtime user state - Config.toml, Logs, the managed NAND - lives
+// under this directory instead of the portable/installed location. That is
+// what lets two processes run side by side on one PC for local netplay
+// testing, each with its own Config.toml/Logs/NAND. Must be set before the
+// config is first loaded; afterwards the loaded RuntimeUserConfig is cached.
+inline std::optional<std::filesystem::path>& UserDataDirOverrideStorage() {
+    static std::optional<std::filesystem::path> storage;
+    return storage;
+}
+
+inline void SetUserDataDirOverride(const std::filesystem::path& path) {
+    if (path.empty()) {
+        UserDataDirOverrideStorage().reset();
+    } else {
+        UserDataDirOverrideStorage() = path;
+    }
+}
+
+inline const std::optional<std::filesystem::path>& UserDataDirOverride() {
+    return UserDataDirOverrideStorage();
+}
+
 inline std::filesystem::path ApplicationDataDirectory() {
+    if (const auto& userDataOverride = UserDataDirOverrideStorage(); userDataOverride && !userDataOverride->empty()) {
+        return *userDataOverride;
+    }
     if (const auto& portableRoot = PortableRootDirectory()) {
         return *portableRoot / kPortableUserDataDirectoryName;
     }
@@ -669,6 +707,20 @@ inline void EnsureConfigFile() {
               "# American English text instead of the PAL English text, if tools/make_us_text.py\n"
               "# has made it from an NTSC-U disc image (<dvd_root>/text_us).\n"
               "us_text = true\n\n"
+              "[netplay]\n"
+              "# Lockstep netplay over UDP. role is \"off\", \"host\" or \"client\"; the\n"
+              "# command line (--netplay-host / --netplay-client <ip>) overrides it.\n"
+              "# Two processes on one PC need distinct --user-data dirs and mirrored\n"
+              "# local_port / peer_port values.\n"
+              "# role = \"off\"\n"
+              "# peer_host = \"127.0.0.1\"\n"
+              "# local_port = 27888\n"
+              "# peer_port = 27889\n"
+              "# player_index = 0\n"
+              "# player_count = 2\n"
+              "# input_delay_frames = 2\n"
+              "# desync_check_interval = 30\n"
+              "# deterministic = false\n\n"
               "[paths]\n"
               "# dvd_root = \"D:\\\\WiiSportsResort\\\\DATA\"\n"
               "# nand_root = \"D:\\\\WiiNand\"\n"
@@ -965,6 +1017,36 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
         config.steamInputAppId = *value;
     }
     config.networkEnabled = FindConfigValue<bool>(document, "network", "enabled");
+    if (auto value = FindConfigValue<std::string>(document, "netplay", "role")) {
+        if (*value == "off" || *value == "host" || *value == "client") {
+            config.netplayRole = *value;
+        } else {
+            std::cerr << "[runtime-config] Unknown netplay.role=\"" << *value
+                      << "\", using \"off\"" << std::endl;
+        }
+    }
+    if (auto value = FindConfigValue<std::string>(document, "netplay", "peer_host"); value && !value->empty()) {
+        config.netplayPeerHost = *value;
+    }
+    if (auto value = FindConfigUint(document, "netplay", "local_port"); value && *value >= 1 && *value <= 65535) {
+        config.netplayLocalPort = *value;
+    }
+    if (auto value = FindConfigUint(document, "netplay", "peer_port"); value && *value >= 1 && *value <= 65535) {
+        config.netplayPeerPort = *value;
+    }
+    if (auto value = FindConfigUint(document, "netplay", "player_index"); value && *value <= 3) {
+        config.netplayPlayerIndex = *value;
+    }
+    if (auto value = FindConfigUint(document, "netplay", "player_count"); value && *value >= 1 && *value <= 4) {
+        config.netplayPlayerCount = *value;
+    }
+    if (auto value = FindConfigUint(document, "netplay", "input_delay_frames")) {
+        config.netplayInputDelay = *value;
+    }
+    if (auto value = FindConfigUint(document, "netplay", "desync_check_interval")) {
+        config.netplayDesyncInterval = *value;
+    }
+    config.netplayDeterministic = FindConfigValue<bool>(document, "netplay", "deterministic");
     config.discordPresenceEnabled = FindConfigValue<bool>(document, "discord", "enabled");
     config.gameUsText = FindConfigValue<bool>(document, "game", "us_text");
     config.discordClientId = FindConfigValue<std::string>(document, "discord", "client_id");
@@ -1943,6 +2025,51 @@ inline std::string DisplayMode(std::string fallback = "windowed") {
 
 inline bool NetworkEnabled(bool fallback = true) {
     return Get().networkEnabled.value_or(fallback);
+}
+
+// [netplay] getters. Values are validated at parse time; the fallbacks are
+// what an unset key asks for, so callers pass role-aware defaults (the host
+// listens on 27888 as player 0, the client on 27889 as player 1).
+inline std::string NetplayRole(std::string fallback = "off") {
+    const auto& value = Get().netplayRole;
+    return value && (*value == "off" || *value == "host" || *value == "client") ? *value : std::move(fallback);
+}
+
+inline std::string NetplayPeerHost(std::string fallback = "127.0.0.1") {
+    const auto& value = Get().netplayPeerHost;
+    return value && !value->empty() ? *value : std::move(fallback);
+}
+
+inline bool NetplayDeterministic(bool fallback = false) {
+    return Get().netplayDeterministic.value_or(fallback);
+}
+
+inline uint16_t NetplayLocalPort(uint16_t fallback = 27888) {
+    const auto& value = Get().netplayLocalPort;
+    return value && *value >= 1 && *value <= 65535 ? static_cast<uint16_t>(*value) : fallback;
+}
+
+inline uint16_t NetplayPeerPort(uint16_t fallback = 27889) {
+    const auto& value = Get().netplayPeerPort;
+    return value && *value >= 1 && *value <= 65535 ? static_cast<uint16_t>(*value) : fallback;
+}
+
+inline uint8_t NetplayPlayerIndex(uint8_t fallback = 0) {
+    const auto& value = Get().netplayPlayerIndex;
+    return value && *value <= 3 ? static_cast<uint8_t>(*value) : fallback;
+}
+
+inline uint8_t NetplayPlayerCount(uint8_t fallback = 1) {
+    const auto& value = Get().netplayPlayerCount;
+    return value && *value >= 1 && *value <= 4 ? static_cast<uint8_t>(*value) : fallback;
+}
+
+inline uint32_t NetplayInputDelay(uint32_t fallback = 2) {
+    return Get().netplayInputDelay.value_or(fallback);
+}
+
+inline uint32_t NetplayDesyncInterval(uint32_t fallback = 30) {
+    return Get().netplayDesyncInterval.value_or(fallback);
 }
 
 inline std::string NandRoot(std::string fallback = "") {

@@ -42,6 +42,7 @@ extern "C" int g_gxFrameCount;
 #include "input_bindings.h"
 #include "memory.h"
 #include "ppc_runtime.h"
+#include "netplay/wsr_netplay.h"
 #include "resort_wiimote.h"
 #include "runtime_config.h"
 #include "vr/openxr_wii_remote.h"
@@ -236,19 +237,33 @@ struct Remote {
     bool golfFrozenValid = false;
     double openxrRefYaw = 0.0;
     bool mouseReleasedByUser = false;
+    int bowlGrace = 0;             // Bowling B-hold grace reads (was function-local static in StepOpenXR)
+    bool calibratingPrev = false;  // last MotionPlus calibration state (was function-local static)
     int stepFrame = -1;
     uint64_t batch = 0;
     std::unordered_map<uint32_t,uint64_t> readerBatch;
 
 };
 
-Remote g_local;
-Remote* g_currentRemote = &g_local;
+// One remote per WPAD channel (0..3). Offline/netplay-off only channel 0 is ever
+// bound (see VirtualRemoteActive), which preserves the old singleton behaviour.
+std::array<Remote, 4> g_remotes{};
+Remote* g_currentRemote = &g_remotes[0];
+uint32_t g_currentChan = 0;
 Remote& CurrentRemote() { return *g_currentRemote; }
+uint32_t CurrentChannel() { return g_currentChan; }
 struct RemoteScope {
-    Remote* previous;
-    explicit RemoteScope(Remote& remote) : previous(g_currentRemote) { g_currentRemote = &remote; }
-    ~RemoteScope() { g_currentRemote = previous; }
+    Remote* previousRemote;
+    uint32_t previousChan;
+    RemoteScope(Remote& remote, uint32_t chan)
+        : previousRemote(g_currentRemote), previousChan(g_currentChan) {
+        g_currentRemote = &remote;
+        g_currentChan = chan;
+    }
+    ~RemoteScope() {
+        g_currentRemote = previousRemote;
+        g_currentChan = previousChan;
+    }
 };
 void LoadConventions() {
     if (const char* s = std::getenv("RESORT_MPLS_SIGNS")) {
@@ -259,18 +274,18 @@ void LoadConventions() {
 }
 
 void Announce() {
-    RemoteScope local(g_local);
     if (CurrentRemote().announced) return;
     CurrentRemote().announced = true;
     LoadConventions();
     CurrentRemote().log = std::getenv("RESORT_WIIMOTE_LOG") != nullptr;
     std::fprintf(stderr,
-                 "[wiimote] virtual Wii Remote + MotionPlus on channel 0 (keyboard/mouse or DualSense)\n"
+                 "[wiimote] virtual Wii Remote + MotionPlus on channel %u (keyboard/mouse or DualSense)\n"
                  "[wiimote]   pointer: mouse | A: left click / Z | B: right click / X | 1 / 2: 1 / 2\n"
                  "[wiimote]   +: Enter / = | -: Backspace / - | Home: H | D-pad: arrows / WASD\n"
                  "[wiimote]   tilt (MotionPlus): hold Left Shift or middle mouse and move the mouse, wheel rolls\n"
                  "[wiimote]   shake: Space | recenter: R\n"
-                 "[wiimote]   mouse capture: automatic while playing (F9 / F10 / Esc releases, click window to re-capture)\n");
+                 "[wiimote]   mouse capture: automatic while playing (F9 / F10 / Esc releases, click window to re-capture)\n",
+                 g_currentChan);
 }
 
 SDL_Gamepad* DualSenseGamepad() {
@@ -284,6 +299,8 @@ SDL_Gamepad* DualSenseGamepad() {
 bool OpenXRWiiRemoteActive(mkw::vr::OpenXRWiiRemoteSample* out = nullptr);
 
 bool VirtualRemoteActive(uint32_t chan) {
+    if (chan >= 4) return false;
+    if (mkw::netplay::IsNetplayEnabled()) return mkw::netplay::IsActiveSlot(chan);
     // OpenXR Touch controllers or a virtual remote stand in on channel 0 unless a non-VR BT remote is active.
     return chan == 0 && (OpenXRWiiRemoteActive() || !WiiRemoteInput::IsRemoteChannel(0));
 }
@@ -303,11 +320,14 @@ bool NunchukAttached() {
 // 0. It ends after 40 samples in a row whose rates differ by at most 0.0002 (0x80277FC0), which no hand can do.
 // Controller list 0x801C4AB8: count +0x18, array +0x1C; the controller's MotionPlus object is at +0x1150, with +0x0C
 // connected, +0x14 a MotionPlus found and +0x3E calibrating (set by 0x80284D58, cleared by 0x80285164).
-bool MplsCalibrating() {
+bool MplsCalibrating(uint32_t chan) {
     const uint32_t list = Memory::Read32(0x806F50A8u);
-    if (list == 0u || !Memory::Contains(list, 0x20u) || Memory::Read32(list + 0x18u) == 0u) return false;
+    if (list == 0u || !Memory::Contains(list, 0x20u)) return false;
+    const uint32_t count = Memory::Read32(list + 0x18u);
+    if (count == 0u || chan >= count) return false;
     const uint32_t array = Memory::Read32(list + 0x1Cu);
-    const uint32_t controller = array != 0u && Memory::Contains(array, 4u) ? Memory::Read32(array) : 0u;
+    const uint32_t controller =
+        array != 0u && Memory::Contains(array + chan * 4u, 4u) ? Memory::Read32(array + chan * 4u) : 0u;
     if (controller == 0u || !Memory::Contains(controller, 0x1154u)) return false;
     const uint32_t mpls = Memory::Read32(controller + 0x1150u);
     return mpls != 0u && Memory::Contains(mpls, 0x48u) && Memory::Read8(mpls + 0x0Cu) != 0u &&
@@ -478,11 +498,102 @@ Mat3 Mat3FromQuat(const std::array<float, 4>& q) {
     return r;
 }
 
-uint32_t StepController(const HostInput& in);
+// ------------------------------------------------------------------------------------------------ netplay input conversion
+// Local capture -> NetPlayerInput (published so AdvanceDeterministicFrame can send it) and
+// synchronized NetPlayerInput -> OpenXRWiiRemoteSample (fed to StepOpenXR for every slot,
+// local and remote alike, so both peers step identical inputs).
+void PublishLocalFromXr(const mkw::vr::OpenXRWiiRemoteSample& xr, uint32_t chan) {
+    mkw::netplay::NetPlayerInput in{};
+    in.frame = mkw::netplay::CurrentFrame();
+    in.slot = static_cast<uint8_t>(chan);
+    in.flags = mkw::netplay::kInputFlagValid | mkw::netplay::kInputFlagVrActive;
+    if (xr.pointer_valid) in.flags |= mkw::netplay::kInputFlagPointerValid;
+    if (xr.orientation_valid) in.flags |= mkw::netplay::kInputFlagOrientValid;
+    if (xr.angular_velocity_valid) in.flags |= mkw::netplay::kInputFlagAngVelValid;
+    if (xr.linear_velocity_valid) in.flags |= mkw::netplay::kInputFlagLinVelValid;
+    in.hold = static_cast<uint16_t>(xr.hold & 0xFFFFu);
+    if (xr.recenter) in.extra_buttons |= mkw::netplay::kExtraBtnRecenter;
+    if (xr.right_grip) in.extra_buttons |= mkw::netplay::kExtraBtnRightGrip;
+    if (xr.right_b) in.extra_buttons |= mkw::netplay::kExtraBtnRightB;
+    if (xr.left_grip) in.extra_buttons |= mkw::netplay::kExtraBtnLeftGrip;
+    if (xr.left_x) in.extra_buttons |= mkw::netplay::kExtraBtnLeftX;
+    if (xr.left_menu) in.extra_buttons |= mkw::netplay::kExtraBtnLeftMenu;
+    in.stick[0] = xr.stick[0]; in.stick[1] = xr.stick[1];
+    in.right_stick[0] = xr.right_stick[0]; in.right_stick[1] = xr.right_stick[1];
+    for (int i = 0; i < 3; ++i) {
+        in.acc[i] = xr.acc[i];
+        in.nunchuk_acc[i] = xr.nunchuk_acc[i];
+        in.angular_velocity[i] = xr.angular_velocity[i];
+        in.linear_velocity[i] = xr.linear_velocity[i];
+    }
+    for (int i = 0; i < 4; ++i) in.orientation[i] = xr.orientation[i];
+    in.pointer[0] = xr.pointer[0]; in.pointer[1] = xr.pointer[1];
+    in.horizon[0] = xr.horizon[0]; in.horizon[1] = xr.horizon[1];
+    mkw::netplay::PublishLocalInput(in);
+}
+
+void PublishLocalFromHost(const HostInput& host, uint32_t chan) {
+    mkw::netplay::NetPlayerInput in{};
+    in.frame = mkw::netplay::CurrentFrame();
+    in.slot = static_cast<uint8_t>(chan);
+    in.flags = mkw::netplay::kInputFlagValid;
+    in.hold = static_cast<uint16_t>(host.hold & 0xFFFFu);
+    if (host.recenter) in.extra_buttons |= mkw::netplay::kExtraBtnRecenter;
+    if (host.focused && !host.controller) {
+        in.flags |= mkw::netplay::kInputFlagPointerValid;
+        in.pointer[0] = static_cast<float>(host.mouseX);
+        in.pointer[1] = static_cast<float>(host.mouseY);
+    }
+    if (host.controller) {
+        in.flags |= mkw::netplay::kInputFlagAngVelValid;
+        in.angular_velocity[0] = static_cast<float>(host.gyro.x);
+        in.angular_velocity[1] = static_cast<float>(host.gyro.y);
+        in.angular_velocity[2] = static_cast<float>(host.gyro.z);
+        if (host.accValid) {
+            in.acc[0] = static_cast<float>(host.acc.x);
+            in.acc[1] = static_cast<float>(host.acc.y);
+            in.acc[2] = static_cast<float>(host.acc.z);
+        }
+    }
+    mkw::netplay::PublishLocalInput(in);
+}
+
+mkw::vr::OpenXRWiiRemoteSample XrFromNet(const mkw::netplay::NetPlayerInput& in) {
+    mkw::vr::OpenXRWiiRemoteSample xr{};
+    xr.hold = in.hold;
+    xr.stick = {in.stick[0], in.stick[1]};
+    xr.right_stick = {in.right_stick[0], in.right_stick[1]};
+    xr.acc = {in.acc[0], in.acc[1], in.acc[2]};
+    xr.nunchuk_acc = {in.nunchuk_acc[0], in.nunchuk_acc[1], in.nunchuk_acc[2]};
+    xr.orientation = {in.orientation[0], in.orientation[1], in.orientation[2], in.orientation[3]};
+    xr.orientation_valid = (in.flags & mkw::netplay::kInputFlagOrientValid) != 0;
+    xr.angular_velocity = {in.angular_velocity[0], in.angular_velocity[1], in.angular_velocity[2]};
+    xr.angular_velocity_valid = (in.flags & mkw::netplay::kInputFlagAngVelValid) != 0;
+    xr.linear_velocity = {in.linear_velocity[0], in.linear_velocity[1], in.linear_velocity[2]};
+    xr.linear_velocity_valid = (in.flags & mkw::netplay::kInputFlagLinVelValid) != 0;
+    xr.pointer_valid = (in.flags & mkw::netplay::kInputFlagPointerValid) != 0;
+    xr.pointer = {in.pointer[0], in.pointer[1]};
+    xr.horizon = {in.horizon[0], in.horizon[1]};
+    xr.recenter = (in.extra_buttons & mkw::netplay::kExtraBtnRecenter) != 0;
+    xr.right_grip = (in.extra_buttons & mkw::netplay::kExtraBtnRightGrip) != 0;
+    xr.right_b = (in.extra_buttons & mkw::netplay::kExtraBtnRightB) != 0;
+    xr.left_grip = (in.extra_buttons & mkw::netplay::kExtraBtnLeftGrip) != 0;
+    xr.left_x = (in.extra_buttons & mkw::netplay::kExtraBtnLeftX) != 0;
+    xr.left_menu = (in.extra_buttons & mkw::netplay::kExtraBtnLeftMenu) != 0;
+    return xr;
+}
+
+uint32_t StepController(const HostInput& in, uint32_t chan);
+uint32_t StepFromHost(uint32_t maxSamples, double dt, uint32_t chan, const HostInput& in);
 void ProcessMotionPlus(Sample& s, uint32_t channel = 0);
 
-uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& xr, double dt) {
+uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& xr, double dt, uint32_t chan) {
     Remote& r = CurrentRemote();
+    // Single-player headset/scene policy (WsrVR*) describes the wearer's own view, so in
+    // netplay it applies only to the local slot; remote slots step the pure synchronized
+    // input. Offline (netplay off) the local slot is channel 0, as before.
+    const bool netplay = mkw::netplay::IsNetplayEnabled();
+    const bool localPolicy = netplay ? chan == static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex()) : chan == 0;
     if (!r.openxrActive) {
         r.openxrActive = true;
         if (r.tilting) {
@@ -498,20 +609,21 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
         if (!r.openxrAnnounced) {
             r.openxrAnnounced = true;
             std::fprintf(stderr,
-                         "[wiimote] OpenXR 6DoF Touch Controllers active on channel 0 (Direct 6DoF pose + velocity)\n");
+                         "[wiimote] OpenXR 6DoF Touch Controllers active on channel %u (Direct 6DoF pose + velocity)\n", chan);
         }
     }
 
     const int32_t sceneId = mkw::vr::WsrVRCurrentSceneId();
     // Golf: taking the club with both hands presses B and recentres the remote; A is held only while
     // the club head is at the ball (contact-gated swing, user 2026-12-14).
-    const uint32_t golfAddress = (sceneId == 14) ? mkw::vr::WsrVRGolfAddressPulse() : 0u;
+    const uint32_t golfAddress = (localPolicy && sceneId == 14) ? mkw::vr::WsrVRGolfAddressPulse() : 0u;
     const bool wantRecenter = xr.recenter || (sceneId >= 4 && xr.right_b) || (golfAddress & 4u) != 0u;
     Mat3 rawR = xr.orientation_valid ? Mat3FromQuat(xr.orientation) : r.prevR;
     // Golf contact-gated swing: while both hands hold the club, the remote is the right controller as
     // if fixed on the drawn club (wsr_vr_policy.cpp GolfClubStepLocked), so the game swings that club.
     float golfCorr[9];
-    const bool golfVirtual = sceneId == 14 && xr.orientation_valid && mkw::vr::WsrVRGolfRemoteCorrection(golfCorr);
+    const bool golfVirtual =
+        localPolicy && sceneId == 14 && xr.orientation_valid && mkw::vr::WsrVRGolfRemoteCorrection(golfCorr);
     if (golfVirtual) {
         Mat3 c;
         for (int i = 0; i < 3; ++i)
@@ -531,22 +643,22 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
     }
     if (wantRecenter && !r.recenterHeld) {
         r.angle = {};
-        if (sceneId == 4) {
+        if (localPolicy && sceneId == 4) {
             mkw::vr::WsrVRRecenterSwordplayRig();
         }
-        if (sceneId == 11) {
+        if (localPolicy && sceneId == 11) {
             mkw::vr::WsrVRPngResetHeight();
         }
         GuestInterruptCallbackContext call;
-        call.get()->gpr[3] = 0;
+        call.get()->gpr[3] = chan;
         MKW_GUEST_FUNC(800CE180)(call.get());
     }
     r.recenterHeld = wantRecenter;
 
     uint32_t hold = xr.hold;
     // Table Tennis first person: the left stick walks the player (wsr_vr_policy.cpp), not the D-pad.
-    if (sceneId != 4 && !(sceneId == 11 && mkw::vr::WsrVRPngFirstPersonActive()) &&
-        !mkw::vr::WsrVRBskFirstPersonActive()) {
+    if (sceneId != 4 && !(localPolicy && sceneId == 11 && mkw::vr::WsrVRPngFirstPersonActive()) &&
+        !(localPolicy && mkw::vr::WsrVRBskFirstPersonActive())) {
         if (xr.stick[0] < -0.55f) hold |= kBtnLeft;
         if (xr.stick[0] > 0.55f) hold |= kBtnRight;
         if (xr.stick[1] > 0.55f) hold |= kBtnUp;
@@ -557,26 +669,27 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
         // Swordplay (4), Frisbee Dog (7) & Bowling (9): Right Grip or Right Trigger presses B,
         // and Right B is dedicated to recenter rather than C.
         // Swordplay in first person: the grips switch the sword hand and arm Speed Slice (wsr_vr_policy.cpp).
-        const bool swfGrips = mkw::vr::WsrVRSwfFirstPersonActive();
+        const bool swfGrips = localPolicy && mkw::vr::WsrVRSwfFirstPersonActive();
         if (xr.right_grip && !swfGrips) hold |= kBtnB;
         if (swfGrips) hold &= ~mkw::vr::wii_remote::kButtonMinus;
-        if (mkw::vr::WsrVRBskFirstPersonActive() && (xr.left_grip || (hold & mkw::vr::wii_remote::kButtonZ))) {
+        if (localPolicy && mkw::vr::WsrVRBskFirstPersonActive() &&
+            (xr.left_grip || (hold & mkw::vr::wii_remote::kButtonZ))) {
             hold |= kBtnB;  // Basketball: either hand
         }
         if (sceneId == 9) {
             // A quick swing can end before the game has seen B at all: keep B until its analyser has thrown.
             // 5 reads of grace cover the frames until the launch is seen (WsrVRBowlHoldB).
-            static int s_bowlGrace = 0;
             if (hold & kBtnB) {
-                s_bowlGrace = 5;
-            } else if (s_bowlGrace > 0 || mkw::vr::WsrVRBowlHoldB()) {
-                s_bowlGrace = std::max(0, s_bowlGrace - 1);
-                if (mkw::vr::WsrVRBowlFirstPersonActive()) hold |= kBtnB;
+                r.bowlGrace = 5;
+            } else if (r.bowlGrace > 0 ||
+                       (localPolicy && mkw::vr::WsrVRBowlHoldB())) {
+                r.bowlGrace = std::max(0, r.bowlGrace - 1);
+                if (localPolicy && mkw::vr::WsrVRBowlFirstPersonActive()) hold |= kBtnB;
             }
         }
         // Basketball: with the ball, grip and trigger only hold and throw it.
-        if (mkw::vr::WsrVRBskHoldsBall()) hold &= ~kBtnB;
-        if (sceneId == 7 && mkw::vr::WsrVRFldBlockPickupB()) {
+        if (localPolicy && mkw::vr::WsrVRBskHoldsBall()) hold &= ~kBtnB;
+        if (localPolicy && sceneId == 7 && mkw::vr::WsrVRFldBlockPickupB()) {
             hold &= ~kBtnB;
         }
         hold &= ~mkw::vr::wii_remote::kButtonC;
@@ -584,7 +697,7 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
         hold &= ~mkw::vr::wii_remote::kButtonC;
     }
     if (sceneId == 14 || sceneId == 12 || sceneId == 5 || sceneId == 10 || sceneId == 13 || sceneId == 16 ||
-        (sceneId == 6 && mkw::vr::WsrVRArcFirstPersonActive())) {
+        (localPolicy && sceneId == 6 && mkw::vr::WsrVRArcFirstPersonActive())) {
         // Wakeboarding: both hands grip the tow handle, and Minus (left X) chooses free cruising. Held down by the
         // grip, X would be no new press.
         // Archery: the left hand grips the bow.
@@ -596,7 +709,7 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
     hold &= ~mkw::vr::wii_remote::kButtonPlus;
     if (xr.left_menu) hold |= mkw::vr::wii_remote::kButtonPlus;
     if (xr.left_x) hold |= mkw::vr::wii_remote::kButtonMinus;
-    if (mkw::vr::WsrVRBskFirstPersonActive()) {
+    if (localPolicy && mkw::vr::WsrVRBskFirstPersonActive()) {
         // The left grip and trigger hold the ball and left X jumps (wsr_vr_policy.cpp).
         hold &= ~(mkw::vr::wii_remote::kButtonMinus | mkw::vr::wii_remote::kButtonZ);
     }
@@ -609,7 +722,7 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
         // Archery: the hands press A (bow up) and Z (string drawn), wsr_vr_archery.cpp. The remote stands still
         // meanwhile: the game lets the string down again when it moves for long.
         bool arcA = false, arcZ = false;
-        if (mkw::vr::WsrVRArcButtons(xr.right_grip || (xr.hold & kBtnB) != 0u, arcA, arcZ)) {
+        if (localPolicy && mkw::vr::WsrVRArcButtons(xr.right_grip || (xr.hold & kBtnB) != 0u, arcA, arcZ)) {
             hold &= ~(mkw::vr::wii_remote::kButtonZ | kBtnB);
             if (arcA) hold |= mkw::vr::wii_remote::kButtonA;
             if (arcZ) hold |= mkw::vr::wii_remote::kButtonZ;
@@ -619,31 +732,32 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
     if (sceneId == 14) {
         // Hold-A step-up (wsr_vr_policy.cpp): at address A is ours; the game's own A would step the
         // golfer toward the ball and fight the step-up.
-        if (mkw::vr::WsrVRGolfOwnsAButton()) hold &= ~mkw::vr::wii_remote::kButtonA;
+        if (localPolicy && mkw::vr::WsrVRGolfOwnsAButton()) hold &= ~mkw::vr::wii_remote::kButtonA;
         if (golfAddress & 1u) hold |= mkw::vr::wii_remote::kButtonA;
         if (golfAddress & 2u) hold |= mkw::vr::wii_remote::kButtonB;
     }
 
-    const Mat3 refRot =
-        (sceneId == 4) ? RotY(static_cast<double>(mkw::vr::WsrVRSwordplayYawOffset())) : RotY(r.openxrRefYaw);
+    const Mat3 refRot = (localPolicy && sceneId == 4)
+                            ? RotY(static_cast<double>(mkw::vr::WsrVRSwordplayYawOffset()))
+                            : RotY(r.openxrRefYaw);
     Mat3 targetR = xr.orientation_valid ? Mul(refRot, rawR) : r.prevR;
     // Skydiving: the Mii takes the controller's own pose in the world, whatever the game's camera does.
     float omkR[9], omkSeat[9];
-    const bool omkVirtual = sceneId == 17 && mkw::vr::WsrVROmkRemotePose(omkR, omkSeat);
+    const bool omkVirtual = localPolicy && sceneId == 17 && mkw::vr::WsrVROmkRemotePose(omkR, omkSeat);
     if (omkVirtual) {
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 3; ++j) targetR.m[i][j] = omkR[i * 3 + j];
     }
     // Wakeboarding: the remote is the tow handle between the two hands.
     float wkbR[9];
-    const bool wkbVirtual = sceneId == 12 && mkw::vr::WsrVRWkbRemotePose(wkbR);
+    const bool wkbVirtual = localPolicy && sceneId == 12 && mkw::vr::WsrVRWkbRemotePose(wkbR);
     if (wkbVirtual) {
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 3; ++j) targetR.m[i][j] = wkbR[i * 3 + j];
     }
     // The vehicle sports: a remote made from both hands (wsr_vr_vehicles.cpp).
     float vehR[9], vehAcc[3], vehNunchuk[3];
-    const bool vehVirtual = mkw::vr::WsrVRVehRemotePose(vehR, vehAcc, vehNunchuk);
+    const bool vehVirtual = localPolicy && mkw::vr::WsrVRVehRemotePose(vehR, vehAcc, vehNunchuk);
     if (vehVirtual) {
         for (int i = 0; i < 3; ++i)
             for (int j = 0; j < 3; ++j) targetR.m[i][j] = vehR[i * 3 + j];
@@ -683,10 +797,9 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
     // Golf (user, 2026-12-15): shots come only from our club-face contact (wsr_vr_policy.cpp
     // WsrVRObserveGolfShotState), so the game's remote never moves: its swing detection sees nothing.
     // While the game calibrates the MotionPlus the remote lies still and level, wherever the hand is.
-    const bool calibrating = MplsCalibrating();
-    static bool s_calibrating = false;
-    if (calibrating != s_calibrating) {
-        s_calibrating = calibrating;
+    const bool calibrating = MplsCalibrating(chan);
+    if (calibrating != r.calibratingPrev) {
+        r.calibratingPrev = calibrating;
         std::fprintf(stderr, "[wiimote] MotionPlus calibration %s\n", calibrating ? "started, remote held still" : "done");
     }
     const bool golfFrozen = sceneId == 14 || arcFrozen || calibrating;
@@ -730,7 +843,7 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
     bool pointerValid = xr.pointer_valid && std::isfinite(xr.pointer[0]) && std::isfinite(xr.pointer[1]);
     double posX = pointerValid ? static_cast<double>(xr.pointer[0]) : 0.0;
     double posY = pointerValid ? static_cast<double>(xr.pointer[1]) : 0.0;
-    if (sceneId == 7 && mkw::vr::WsrVRFldPickupAimOverride()) {
+    if (localPolicy && sceneId == 7 && mkw::vr::WsrVRFldPickupAimOverride()) {
         pointerValid = true;
         posX = 0.0;
         posY = 0.0;
@@ -766,23 +879,25 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
 }
 
 // ------------------------------------------------------------------------------------------------ simulation
-// Advances the remote by one frame of host input and returns how many 200 Hz samples to emit.
-uint32_t StepLive(uint32_t maxSamples) {
+// Frame dt: fixed deterministic step when the virtual clock owns time, else wall clock (unchanged offline).
+double FrameDt() {
     Remote& r = CurrentRemote();
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        const uint32_t hz = mkw::netplay::VirtualFrameRate();
+        return hz != 0 ? 1.0 / static_cast<double>(hz) : 1.0 / 60.0;
+    }
     const auto now = std::chrono::steady_clock::now();
     double dt = r.lastRead.time_since_epoch().count() == 0 ? 1.0 / 60.0
                                                            : std::chrono::duration<double>(now - r.lastRead).count();
     r.lastRead = now;
-    dt = std::clamp(dt, 1.0 / kSampleHz, 0.1);
+    return std::clamp(dt, 1.0 / kSampleHz, 0.1);
+}
 
-    mkw::vr::OpenXRWiiRemoteSample xr{};
-    if (OpenXRWiiRemoteActive(&xr)) return StepOpenXR(maxSamples, xr, dt);
-    r.openxrActive = false;
-
+uint32_t StepFromHost(uint32_t maxSamples, double dt, uint32_t chan, const HostInput& hostIn) {
+    HostInput in = hostIn;
+    Remote& r = CurrentRemote();
     const uint32_t n = std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(dt * kSampleHz)), 1u, maxSamples);
-
-    HostInput in = ReadHost();
-    if (in.controller) return StepController(in);
+    if (in.controller) return StepController(in, chan);
 
     // Pointer / tilt target for the end of this frame.
     const double startYaw = r.yaw, startPitch = r.pitch, startRoll = r.roll;
@@ -872,7 +987,7 @@ uint32_t StepLive(uint32_t maxSamples) {
         r.angle = r.angle + s.gyro * (sdt / kMplsUnitRadPerSec);
         s.angle = r.angle;
         s.dt = sdt;
-        if (RequestedMplsMode(0)) ProcessMotionPlus(s);
+        if (RequestedMplsMode(chan)) ProcessMotionPlus(s, chan);
         r.prevR = s.R;
         r.prevGyro = s.gyro;
         gen[i] = s;
@@ -1034,12 +1149,12 @@ void ProcessMotionPlus(Sample& s, uint32_t channel) {
     s.sdkMpls=true;
 }
 
-uint32_t StepController(const HostInput& in) {
+uint32_t StepController(const HostInput& in, uint32_t chan) {
     Remote& r=CurrentRemote();
     if(in.recenter && !r.recenterHeld) {
         r.pointerPose={};
         GuestInterruptCallbackContext call;
-        call.get()->gpr[3]=0;
+        call.get()->gpr[3]=chan;
         MKW_GUEST_FUNC(800CE180)(call.get());
     }
     r.recenterHeld=in.recenter;
@@ -1059,7 +1174,7 @@ uint32_t StepController(const HostInput& in) {
         }
         s.roll=std::atan2(s.R.m[0][1],s.R.m[1][1]);
         r.angle=r.angle+gyro*(dt/kMplsUnitRadPerSec);s.angle=r.angle;
-        if(RequestedMplsMode(0))ProcessMotionPlus(s);
+        if(RequestedMplsMode(chan))ProcessMotionPlus(s, chan);
         generated.push_back(s);
         if(generated.size()>16)generated.pop_front();
     };
@@ -1090,14 +1205,65 @@ uint32_t StepController(const HostInput& in) {
     return n;
 }
 
-uint32_t Step(uint32_t maxSamples) {
-    return StepLive(maxSamples);
+// Live (offline) step: OpenXR sample if present, else the host keyboard/mouse/gamepad path.
+uint32_t StepLive(uint32_t maxSamples, uint32_t chan, double dt) {
+    Remote& r = CurrentRemote();
+    mkw::vr::OpenXRWiiRemoteSample xr{};
+    if (OpenXRWiiRemoteActive(&xr)) return StepOpenXR(maxSamples, xr, dt, chan);
+    r.openxrActive = false;
+    return StepFromHost(maxSamples, dt, chan, ReadHost());
+}
+
+// Advances one channel by one frame and returns how many 200 Hz samples were emitted.
+// Netplay off + deterministic off: byte-for-byte the old live behaviour on channel 0.
+uint32_t Step(uint32_t maxSamples, uint32_t chan) {
+    const double dt = FrameDt();
+    if (!mkw::netplay::IsNetplayEnabled()) return StepLive(maxSamples, chan, dt);
+
+    const uint32_t localChan = static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex());
+    const bool isLocal = chan == localChan;
+    mkw::vr::OpenXRWiiRemoteSample xrLive{};
+    bool haveXrLive = false;
+    HostInput hostLive{};
+    bool haveHostLive = false;
+    if (isLocal) {
+        if (OpenXRWiiRemoteActive(&xrLive)) {
+            PublishLocalFromXr(xrLive, chan);
+            haveXrLive = true;
+        } else {
+            hostLive = ReadHost();
+            PublishLocalFromHost(hostLive, chan);
+            haveHostLive = true;
+        }
+    }
+    mkw::netplay::NetPlayerInput netIn{};
+    if (mkw::netplay::ReadSlotInput(chan, netIn) &&
+        (netIn.flags & mkw::netplay::kInputFlagValid) != 0) {
+        const mkw::vr::OpenXRWiiRemoteSample xrSync = XrFromNet(netIn);
+        return StepOpenXR(maxSamples, xrSync, dt, chan);
+    }
+    // Lockstep pipeline not filled yet: the local slot steps its live capture, a remote
+    // slot steps a neutral sample until its first synchronized input arrives.
+    if (isLocal && haveXrLive) return StepOpenXR(maxSamples, xrLive, dt, chan);
+    if (isLocal && haveHostLive) return StepFromHost(maxSamples, dt, chan, hostLive);
+    const mkw::vr::OpenXRWiiRemoteSample neutral{};
+    return StepOpenXR(maxSamples, neutral, dt, chan);
 }
 
 // ------------------------------------------------------------------------------------------------ public hooks
+uint32_t LocalChannel() {
+    return mkw::netplay::IsNetplayEnabled()
+               ? static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex())
+               : 0u;
+}
+
+bool IsLocalChannel(uint32_t chan) { return chan == LocalChannel(); }
+
 bool CursorShouldHide() {
-    return VirtualRemoteActive(0) && !OpenXRWiiRemoteActive() && !DualSenseGamepad() &&
-           SDL_GetKeyboardFocus() != nullptr && !InputBindings::InputBlocked() && !g_local.mouseReleasedByUser;
+    const uint32_t chan = LocalChannel();
+    return VirtualRemoteActive(chan) && !OpenXRWiiRemoteActive() && !DualSenseGamepad() &&
+           SDL_GetKeyboardFocus() != nullptr && !InputBindings::InputBlocked() &&
+           !g_remotes[chan].mouseReleasedByUser;
 }
 
 bool MouseShouldGrab() {
@@ -1126,51 +1292,52 @@ void ComputePointerViewportRect(int winW, int winH, int& outX, int& outY, int& o
     outH = vpH;
 }
 
-bool DualSenseActive() { return VirtualRemoteActive(0) && DualSenseGamepad() != nullptr; }
+bool DualSenseActive() { return VirtualRemoteActive(LocalChannel()) && DualSenseGamepad() != nullptr; }
 
 const char* ActiveInputName() {
-    if (WiiRemoteInput::IsRemoteChannel(0)) return "Wii Remote (Bluetooth)";
+    if (WiiRemoteInput::IsRemoteChannel(LocalChannel())) return "Wii Remote (Bluetooth)";
     if (OpenXRWiiRemoteActive()) return "OpenXR Touch Controllers (Wii Remote + MotionPlus)";
     return DualSenseActive() ? "DualSense gyro" : "Keyboard and mouse";
 }
 
 void HandleSdlEvent(const SDL_Event& ev) {
-    if (ev.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE && ev.gsensor.which == g_local.activeGamepad &&
+    Remote& local = g_remotes[LocalChannel()];
+    if (ev.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE && ev.gsensor.which == local.activeGamepad &&
         !InputBindings::InputBlocked()) {
         const auto& e = ev.gsensor;
         const Vec3 data{e.data[0],e.data[1],e.data[2]};
         if (std::isfinite(data.x) && std::isfinite(data.y) && std::isfinite(data.z)) {
             if(e.sensor == SDL_SENSOR_ACCEL && Len(data)<60) {
-                g_local.sensorAcc = ResortMotion::kpadAccel(data);
+                local.sensorAcc = ResortMotion::kpadAccel(data);
                 // SDL's HIDAPI reports gyro before accel at the same device timestamp.
-                if(!g_local.sensors.empty() && g_local.sensors.back().time==e.sensor_timestamp)
-                    g_local.sensors.back().acc=g_local.sensorAcc;
+                if(!local.sensors.empty() && local.sensors.back().time==e.sensor_timestamp)
+                    local.sensors.back().acc=local.sensorAcc;
             } else if(e.sensor == SDL_SENSOR_GYRO && Len(data)<40) {
-                if(g_local.sensors.size()==512)g_local.sensors.pop_front();
-                g_local.sensors.push_back({e.sensor_timestamp,ResortMotion::bodyGyro(data),g_local.sensorAcc});
+                if(local.sensors.size()==512)local.sensors.pop_front();
+                local.sensors.push_back({e.sensor_timestamp,ResortMotion::bodyGyro(data),local.sensorAcc});
             }
         }
     }
     if (ev.type == SDL_EVENT_MOUSE_WHEEL && !DualSenseGamepad() && !InputBindings::InputBlocked()) {
         const float y = ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -ev.wheel.y : ev.wheel.y;
-        g_local.wheelSteps += y;
+        local.wheelSteps += y;
     }
     if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && ev.key.scancode == SDL_SCANCODE_F9 &&
         !InputBindings::InputBlocked()) {
-        g_local.mouseReleasedByUser = !g_local.mouseReleasedByUser;
-        if (g_local.mouseReleasedByUser && g_local.tilting) {
-            g_local.tilting = false;
+        local.mouseReleasedByUser = !local.mouseReleasedByUser;
+        if (local.mouseReleasedByUser && local.tilting) {
+            local.tilting = false;
             if (SDL_Window* w = SDL_GetWindowFromID(ev.key.windowID)) SDL_SetWindowRelativeMouseMode(w, false);
         }
     }
-    if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && g_local.mouseReleasedByUser &&
+    if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && local.mouseReleasedByUser &&
         !InputBindings::InputBlocked() && !DualSenseGamepad()) {
-        g_local.mouseReleasedByUser = false;
+        local.mouseReleasedByUser = false;
     }
     if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
-        g_local.mouseReleasedByUser = false;
-        if (g_local.tilting) {
-            g_local.tilting = false;
+        local.mouseReleasedByUser = false;
+        if (local.tilting) {
+            local.tilting = false;
         }
         if (SDL_Window* w = SDL_GetWindowFromID(ev.window.windowID)) {
             SDL_SetWindowRelativeMouseMode(w, false);
@@ -1183,6 +1350,7 @@ void HandleSdlEvent(const SDL_Event& ev) {
 // WPADProbe for the virtual remote. Returns false when chan is not ours.
 bool Probe(uint32_t chan, uint32_t typePtr, int32_t& result) {
     if (!VirtualRemoteActive(chan)) return false;
+    RemoteScope remote(g_remotes[chan], chan);
     Announce();
     if (typePtr) Memory::Write32(typePtr, VirtualDevice(RequestedMplsMode(chan) != 0));
     result = 0;
@@ -1241,7 +1409,16 @@ PPC_NATIVE_OVERRIDE(800254C0, WPADControlMpls_HLE, int32_t,
 
 // KPADReadEx(chan, KPADStatus* buf, u32 len, s32* err, BOOL keepLastOnNoData) -> number of samples
 extern "C" int32_t KPADReadEx_HLE(uint32_t chan, uint32_t buf, uint32_t len, uint32_t errPtr, uint32_t keepLast) {
-    RemoteScope remote(g_local);
+    if (chan >= 4) {
+        if (buf != 0 && len != 0) {
+            Zero(buf, guest::kStatusSize);
+            Memory::Write8(buf + guest::kDevType, 0xFD);   // WPAD_DEV_NOT_FOUND, as KPAD does
+            Memory::Write8(buf + guest::kWpadErr, 0xFF);
+        }
+        if (errPtr) Memory::Write32(errPtr, static_cast<uint32_t>(guest::kKpadErrNoController));
+        return 0;
+    }
+    RemoteScope remote(g_remotes[chan], chan);
     (void)keepLast;
     int32_t err = guest::kKpadErrNone;
     int32_t written = 0;
@@ -1260,7 +1437,7 @@ extern "C" int32_t KPADReadEx_HLE(uint32_t chan, uint32_t buf, uint32_t len, uin
             // controller at 0x802412F8, each with its own buffer). Advance the remote once per frame and hand every
             // reader the same samples; button edges are tracked per reader buffer so each one sees the press.
             if (CurrentRemote().recentCount == 0 || CurrentRemote().stepFrame != g_gxFrameCount) {
-                Step(16);
+                Step(16, chan);
                 CurrentRemote().stepFrame = g_gxFrameCount;
                 ++CurrentRemote().batch;
             }
@@ -1303,7 +1480,20 @@ PPC_NATIVE_OVERRIDE(800CB890, KPADReadEx_HLE, int32_t,
 
 // KPAD raw sample copy (KPADGetUnifiedWpadStatus): count 0x40-byte samples, newest first.
 extern "C" void KPADGetUnifiedWpadStatus_HLE(uint32_t chan, uint32_t dst, uint32_t count) {
-    RemoteScope remote(g_local);
+    if (chan >= 4) {
+        try {
+            count = std::min<uint32_t>(count, 16);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t a = dst + i * guest::kRawSize;
+                Zero(a, guest::kRawSize);
+                Memory::Write8(a + guest::kRawDev, 0xFD);
+                Memory::Write8(a + guest::kRawErr, 0xFF);
+            }
+        } catch (const Memory::AccessViolation&) {
+        }
+        return;
+    }
+    RemoteScope remote(g_remotes[chan], chan);
     try {
         count = std::min<uint32_t>(count, 16);
         const bool active = VirtualRemoteActive(chan);

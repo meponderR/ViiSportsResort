@@ -1,5 +1,6 @@
 #include "hle_stubs.h"
 #include "memory.h"
+#include "netplay/wsr_netplay.h"
 #include "hle/controller_status_contract.h"
 #include "vr/openxr_wii_remote.h"
 #include "wii_remote_input.h"
@@ -168,6 +169,21 @@ PPC_NATIVE_OVERRIDE(80020670, WPADProbe_HLE, int32_t, (uint32_t chan, uint32_t t
 extern "C" void WPADControlMotor_HLE(uint32_t chan, uint32_t command)
 {
     const bool on = command == kWpadMotorRumble && PAD_HLE_RumbleEnabled();
+    if (mkw::netplay::IsNetplayEnabled()) {
+        // Record the per-slot rumble for lockstep forwarding; only the owning
+        // process vibrates, and only its local slot drives this headset/gamepad.
+        if (chan < WpadContract::kChannelCount) {
+            mkw::netplay::SetSlotRumble(chan, on);
+            if (chan == static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex())) {
+                if (WiiRemoteInput::IsVrControllerChannel(chan)) {
+                    mkw::vr::OpenXRSetWiiRemoteRumble(on);
+                } else {
+                    PADControlMotor(chan, on ? PAD_MOTOR_RUMBLE : PAD_MOTOR_STOP_HARD);
+                }
+            }
+        }
+        return;
+    }
     if (chan < WpadContract::kChannelCount && WiiRemoteInput::IsVrControllerChannel(chan)) {
         mkw::vr::OpenXRSetWiiRemoteRumble(on);
         return;
@@ -190,7 +206,7 @@ extern "C" int32_t WPADGetInfoAsync_HLE(uint32_t chan, uint32_t infoPtr, uint32_
         Memory::Write32(infoPtr + 0x0C, 0);
         Memory::Write32(infoPtr + 0x10, 0);
         Memory::Write8(infoPtr + 0x14, 4);
-        Memory::Write8(infoPtr + 0x15, 1);
+        Memory::Write8(infoPtr + 0x15, static_cast<uint8_t>(1u << chan)); // led: one bit per channel
         return CompleteWpadRequest(chan, callback, kStatusOk);
     }
     (void)infoPtr;

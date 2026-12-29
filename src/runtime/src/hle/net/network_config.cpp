@@ -3,6 +3,7 @@
 #include "abi_bridge.h"
 #include "ppc_runtime.h"
 #include "guest_function_imports.h"
+#include "netplay/wsr_netplay.h"
 
 namespace NetworkHle {
 
@@ -105,6 +106,12 @@ static int64_t g_kdTimeUtcDiff = 0;
 static uint64_t g_kdTimeRtc = 0;
 
 static uint64_t KdAdjustedUtcSeconds() {
+    // Deterministic mode: universal time comes from the negotiated virtual
+    // clock (identical on both peers at the same frame), not the host wall
+    // clock. The guest-set UTC diff still applies on top, as offline.
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        return static_cast<uint64_t>(mkw::netplay::GetVirtualUtcSeconds() + g_kdTimeUtcDiff);
+    }
     const int64_t now = static_cast<int64_t>(std::time(nullptr));
     return static_cast<uint64_t>(now + g_kdTimeUtcDiff);
 }
@@ -131,7 +138,12 @@ int32_t HandleKdTimeIoctl(uint32_t cmd, uint32_t inBuf, uint32_t inLen, uint32_t
     case IOCTL_NW24_SET_UNIVERSAL_TIME:
         if (inBuf && inLen >= 8) {
             const uint64_t requestedUtc = Memory::Read64(inBuf);
-            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+            // Measure the diff against the same clock KdAdjustedUtcSeconds()
+            // reads, so a guest-set universal time round-trips identically
+            // on both peers instead of depending on each host's wall clock.
+            const int64_t now = mkw::netplay::IsDeterministicClockActive()
+                                    ? mkw::netplay::GetVirtualUtcSeconds()
+                                    : static_cast<int64_t>(std::time(nullptr));
             g_kdTimeUtcDiff = static_cast<int64_t>(requestedUtc) - now;
         }
         break;

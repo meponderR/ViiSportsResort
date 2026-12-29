@@ -5,6 +5,7 @@
 #include "memory.h"
 #include "runtime_log.h"
 #include "timebase_contract.h"
+#include "netplay/wsr_netplay.h"
 
 #include <array>
 #include <bitset>
@@ -83,6 +84,13 @@ uint64_t InitialTimeBase()
 const uint64_t g_timeBaseOrigin = InitialTimeBase();
 
 uint64_t GetTimeBase() {
+    // Deterministic netplay: the guest time base is frame-quantized and only
+    // advances at VI retrace boundaries (see AdvanceDeterministicFrame), so
+    // both peers observe identical ticks for identical guest instruction
+    // streams. Offline single-player keeps the wall-clock time base below.
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        return mkw::netplay::GetVirtualTimeBaseTicks();
+    }
     const auto elapsed = std::chrono::steady_clock::now() - g_timeBaseStart;
     const auto nanoseconds =
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();

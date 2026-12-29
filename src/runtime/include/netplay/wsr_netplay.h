@@ -1,0 +1,158 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+
+namespace mkw::netplay {
+
+inline constexpr uint32_t kMaxPlayers = 4u;
+inline constexpr uint32_t kProtocolMagic = 0x5753524Eu; // "WSRN"
+inline constexpr uint16_t kProtocolVersion = 1u;
+
+enum class Role : uint8_t {
+    Off = 0,
+    Host = 1,
+    Client = 2,
+};
+
+struct Config {
+    Role role = Role::Off;
+    bool deterministic_clock = false; // True automatically when role != Off, or via --deterministic
+    uint8_t local_player_index = 0;   // 0..3 (Host defaults to 0, Client defaults to 1)
+    uint8_t player_count = 1;         // 1..4 (2 in standard 2P session)
+    std::string peer_host = "127.0.0.1";
+    uint16_t local_port = 27888;
+    uint16_t peer_port = 27889;
+    uint32_t input_delay_frames = 2;       // Lockstep input delay (2-3 frames for LAN/Tailscale)
+    uint32_t desync_check_interval = 30;   // Compare MEM1+MEM2 hash every N frames (0 = disabled)
+    uint64_t fixed_rtc_epoch_seconds = 1767225600ULL; // 2026-01-01 00:00:00 UTC
+    std::string user_data_dir;             // Optional --user-data override for 2-process local testing
+};
+
+// Bit flags for NetPlayerInput::flags
+inline constexpr uint8_t kInputFlagValid = 1u << 0;
+inline constexpr uint8_t kInputFlagPointerValid = 1u << 1;
+inline constexpr uint8_t kInputFlagOrientValid = 1u << 2;
+inline constexpr uint8_t kInputFlagAngVelValid = 1u << 3;
+inline constexpr uint8_t kInputFlagLinVelValid = 1u << 4;
+inline constexpr uint8_t kInputFlagVrActive = 1u << 5;
+inline constexpr uint8_t kInputFlagRumbleRequest = 1u << 6;
+
+// Bit flags for NetPlayerInput::extra_buttons
+inline constexpr uint16_t kExtraBtnRecenter = 1u << 0;
+inline constexpr uint16_t kExtraBtnRightGrip = 1u << 1;
+inline constexpr uint16_t kExtraBtnRightB = 1u << 2;
+inline constexpr uint16_t kExtraBtnLeftGrip = 1u << 3;
+inline constexpr uint16_t kExtraBtnLeftX = 1u << 4;
+inline constexpr uint16_t kExtraBtnLeftMenu = 1u << 5;
+inline constexpr uint16_t kExtraBtnSwordHandLeft = 1u << 6;
+inline constexpr uint16_t kExtraBtnGuard = 1u << 7;
+
+// Bit flags for NetPlayerInput::vr_sport_flags
+inline constexpr uint8_t kSportFlagHasMtx = 1u << 0;
+inline constexpr uint8_t kSportFlagHasStageXz = 1u << 1;
+inline constexpr uint8_t kSportFlagHasHitFace = 1u << 2;
+inline constexpr uint8_t kSportFlagHasSwing = 1u << 3;
+
+// Per-frame input + 6DoF VR sport state for one player slot.
+// Packed POD so it can be serialized directly into UDP lockstep packets.
+struct NetPlayerInput {
+    uint32_t frame = 0;
+    uint8_t slot = 0;
+    uint8_t flags = 0;
+    uint16_t extra_buttons = 0;
+    uint16_t hold = 0;
+    uint16_t reserved = 0;
+
+    float stick[2] = {0.0f, 0.0f};
+    float right_stick[2] = {0.0f, 0.0f};
+    float acc[3] = {0.0f, -1.0f, 0.0f};
+    float nunchuk_acc[3] = {0.0f, -1.0f, 0.0f};
+    float orientation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float angular_velocity[3] = {0.0f, 0.0f, 0.0f};
+    float linear_velocity[3] = {0.0f, 0.0f, 0.0f};
+    float pointer[2] = {0.0f, 0.0f};
+    float horizon[2] = {1.0f, 0.0f};
+
+    // 6DoF VR sport extension (Swordplay sword/stageXZ, Table Tennis paddle/hitFace)
+    uint8_t vr_sport_flags = 0;
+    uint8_t pad[3] = {0, 0, 0};
+    float world_mtx[12] = {};
+    float stage_xz[2] = {0.0f, 0.0f};
+    float swing_power = 0.0f;
+    float hit_face_n[3] = {0.0f, 0.0f, 0.0f};
+    float yaw = 0.0f;
+    float upm = 10.0f;
+};
+
+// --- Lifecycle & Configuration ---
+
+// Configures netplay/deterministic mode from parsed CLI args and Config.toml.
+// Must be called early in RuntimeMain before NAND/OS/VI initialization.
+bool Initialize(const Config& config);
+void Shutdown();
+
+// Connects Host <-> Client over UDP, negotiates RTC epoch, player count & input delay,
+// and verifies/syncs RFL_DB.dat + setting.txt in nandRoot so both instances boot identically.
+bool PerformHandshakeAndSyncNand(const std::filesystem::path& nandRoot);
+
+bool IsNetplayEnabled() noexcept;
+bool IsDeterministicClockActive() noexcept;
+const Config& GetConfig() noexcept;
+uint8_t LocalPlayerIndex() noexcept;
+uint8_t PlayerCount() noexcept;
+bool IsRemoteSlot(uint32_t chan) noexcept;
+bool IsActiveSlot(uint32_t chan) noexcept;
+const std::string& UserDataDirOverride() noexcept;
+
+// --- Deterministic Virtual Clock (Phase 1) ---
+
+// Fixed VI frame rate (60 Hz NTSC / 50 Hz PAL). Default 60 Hz until VI sets format.
+void SetVirtualFrameRate(uint32_t hz) noexcept;
+uint32_t VirtualFrameRate() noexcept;
+
+// Called once per VI retrace boundary when deterministic/netplay mode is active.
+// Exchanges UDP lockstep inputs for the upcoming frame, updates per-slot inputs,
+// advances virtual ticks by exactly 1 frame, and runs periodic RAM checksum verification.
+void AdvanceDeterministicFrame();
+
+uint32_t CurrentFrame() noexcept;
+uint64_t GetVirtualTimeBaseOriginTicks() noexcept;
+uint64_t GetVirtualTimeBaseTicks() noexcept;
+uint64_t GetVirtualMicroseconds() noexcept;
+int64_t GetVirtualUtcSeconds() noexcept;
+
+// --- Per-Slot Input & VR Sport State Exchange (Phases 2-5) ---
+
+// Local input producer (resort_wiimote_kbm / openxr_input) publishes the latest local sample
+// so AdvanceDeterministicFrame() can snapshot and send it for frame + input_delay_frames.
+void PublishLocalInput(const NetPlayerInput& input) noexcept;
+
+// Local VR sport hooks (Swordplay, Table Tennis, etc.) publish their 6DoF sport state
+// to be piggybacked onto the next outgoing NetPlayerInput packet.
+void PublishLocalVrSportState(uint8_t vr_sport_flags,
+                              const float world_mtx[12],
+                              const float stage_xz[2],
+                              float swing_power,
+                              const float hit_face_n[3],
+                              float yaw,
+                              float upm,
+                              uint16_t extra_btn_mask = 0u,
+                              uint16_t extra_btn_values = 0u) noexcept;
+
+// Guest consumers (resort_wiimote_kbm / wsr_vr_swordplay / wsr_vr_table_tennis) read the
+// lockstep-synchronized input for the current frame for any active slot (0..3).
+bool ReadSlotInput(uint32_t chan, NetPlayerInput& out) noexcept;
+
+// Rumble routing: guest WPADControlMotor writes per-slot rumble; netplay forwards remote
+// slot rumble bits back to the owning peer so only the owning headset vibrates.
+void SetSlotRumble(uint32_t chan, bool on) noexcept;
+bool GetLocalRumble() noexcept;
+
+// Diagnostics
+uint64_t LastSyncHash() noexcept;
+uint32_t DesyncCount() noexcept;
+
+} // namespace mkw::netplay

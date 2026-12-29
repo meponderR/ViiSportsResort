@@ -6,6 +6,7 @@
 
 #include "discord_presence.h"
 #include "runtime_log.h"
+#include "netplay/wsr_netplay.h"
 
 extern "C" void OSSleepThread_HLE_8004ee20(CpuContext* ctx);
 
@@ -131,6 +132,13 @@ using DolphinClock = std::chrono::steady_clock;
 static const DolphinClock::time_point g_dolphinElapsedStart = DolphinClock::now();
 
 static uint32_t DolphinElapsedMilliseconds() {
+    // Deterministic mode: derive elapsed ms from the virtual clock. The
+    // virtual origin is fixed/negotiated, so both peers report the identical
+    // value (modulo the same u32 wrap) at the same frame, instead of each
+    // host's steady_clock elapsed time.
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        return static_cast<uint32_t>(mkw::netplay::GetVirtualMicroseconds() / 1000u);
+    }
     return static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(DolphinClock::now() - g_dolphinElapsedStart).count());
 }
@@ -271,9 +279,16 @@ static int32_t HandleDolphinIoctlv(uint32_t cmd, uint32_t numIn, uint32_t numOut
             if (!singleOut(8u, out)) {
                 return ISFS_EINVAL;
             }
-            const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count();
-            const uint64_t value = static_cast<uint64_t>(nowMs);
+            uint64_t value = 0;
+            if (mkw::netplay::IsDeterministicClockActive()) {
+                // System time is epoch milliseconds; deterministic mode reads
+                // the negotiated virtual UTC seconds (identical on both peers).
+                value = static_cast<uint64_t>(mkw::netplay::GetVirtualUtcSeconds()) * 1000ULL;
+            } else {
+                const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count();
+                value = static_cast<uint64_t>(nowMs);
+            }
             Memory::Write32(out.address, static_cast<uint32_t>(value >> 32));
             Memory::Write32(out.address + 4u, static_cast<uint32_t>(value));
             return ISFS_OK;

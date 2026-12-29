@@ -15,6 +15,7 @@
 #include "guest_small_data.h"
 #include "os_internal.h"
 #include "guest_function_imports.h"
+#include "netplay/wsr_netplay.h"
 
 // ============================================================================
 // Alarm queue helpers
@@ -160,6 +161,16 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
 
     bool handledAny = false;
 
+    // Deterministic mode: one consistent cap regardless of call site (callers
+    // pass 8, 32, ...), so both peers drain the same number of alarms per
+    // pump at the same virtual time. ReadSystemTime() already compares
+    // against virtual ticks there because PPC_Mftb returns the virtual time
+    // base when deterministic mode is active. The drain order below stays
+    // fixed in both modes: alarms -> network -> bluetooth -> nand.
+    constexpr int kDeterministicMaxToProcess = 64;
+    const int effectiveMaxToProcess =
+        mkw::netplay::IsDeterministicClockActive() ? kDeterministicMaxToProcess : maxToProcess;
+
     // Keep the alarm recursion guard scoped to alarm dispatch itself. IOS
     // completion may wake and immediately switch into a guest fiber; carrying
     // g_alarmProcessDepth across that switch would make the resumed fiber skip
@@ -170,7 +181,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
         const uint32_t queueBase = kAlarmQueueAddr;
 
         try {
-            for (int i = 0; i < maxToProcess; ++i) {
+            for (int i = 0; i < effectiveMaxToProcess; ++i) {
                 const uint32_t alarm = ::Memory::Read32(queueBase);
                 if (alarm == 0) {
                     break;
@@ -241,7 +252,7 @@ bool ProcessAlarmQueue(CpuContext* cpu, int maxToProcess)
         completionNeedsReschedule = true;
     }
 
-    if (NandProcessPendingCallbacks(cpu, maxToProcess)) {
+    if (NandProcessPendingCallbacks(cpu, effectiveMaxToProcess)) {
         handledAny = true;
         completionNeedsReschedule = true;
     }

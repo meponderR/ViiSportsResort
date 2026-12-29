@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "vr/openxr_wii_remote.h"
+#include "netplay/wsr_netplay.h"
 
 #include <atomic>
 #include <chrono>
@@ -122,8 +123,12 @@ void OpenXRWithdrawWiiRemote() noexcept {
 }
 
 bool OpenXRWiiRemoteRumbleRequested() noexcept {
+    // Netplay: the peer's WPADControlMotor for our slot arrives via
+    // netplay::GetLocalRumble(), so the owning headset vibrates even though
+    // this process never called OpenXRSetWiiRemoteRumble for it.
+    const bool netplayRumble = mkw::netplay::IsNetplayEnabled() && mkw::netplay::GetLocalRumble();
     return OpenXRGetControllerMode() == OpenXRControllerMode::WiiRemote &&
-           wii_remote_bridge::g_rumble.load(std::memory_order_relaxed);
+           (netplayRumble || wii_remote_bridge::g_rumble.load(std::memory_order_relaxed));
 }
 
 } // namespace mkw::vr

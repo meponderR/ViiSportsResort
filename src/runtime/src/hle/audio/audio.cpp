@@ -6,6 +6,7 @@
 #include "ax_dsp.h"
 #include "music_attenuation.h"
 #include "runtime_log.h"
+#include "netplay/wsr_netplay.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -411,11 +412,22 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
     CpuContext* cpu = ctx ? ctx : &GetPersistentCpuContext();
     CpuContextScope scope(cpu);
 
+    const bool deterministicClock = mkw::netplay::IsDeterministicClockActive();
+
     int blocksCompleted = 0;
     while (true) {
+        // Deterministic mode: never let host mix-worker timing decide whether
+        // a block completes this tick. Join the worker before checking the
+        // accumulator and disable deferWhileMixing, so block completion is a
+        // pure function of the (virtual) accumulator and both peers deliver
+        // AI DMA blocks on identical ticks. The join per block below is kept
+        // in both modes: guest code must not observe mix output before it.
+        if (deterministicClock) {
+            AxDspHle::JoinMixWorker();
+        }
         // A block due while the previous mix is still running would block on it; leave it for the
         // next service point unless the backlog is getting long.
-        const bool deferWhileMixing = AxDspHle::MixWorkerBusy();
+        const bool deferWhileMixing = !deterministicClock && AxDspHle::MixWorkerBusy();
         // Claim the block in one critical section; sample-then-consume separately gains
         // nothing since the callback below (the only reentrancy point) runs mutex-released.
         {
@@ -499,9 +511,11 @@ void Audio_HLE_Tick(CpuContext* ctx, uint32_t deltaMicros)
 
 namespace {
 
-// Wall-clock delta since the previous poll, from whichever pump ran it. All
-// pumps live on the guest thread, so the one thread_local cursor is shared and
-// no interval is ever counted twice or dropped between them.
+// Delta since the previous poll, from whichever pump ran it. All pumps live on
+// the guest thread, so the one thread_local cursor is shared and no interval
+// is ever counted twice or dropped between them. Offline this is the
+// wall-clock delta; in deterministic mode it is the virtual-clock delta, so
+// the AI DMA accumulator advances by identical amounts on both peers.
 int64_t ConsumeAudioPollDeltaMicros()
 {
     using Clock = std::chrono::steady_clock;
@@ -511,6 +525,23 @@ int64_t ConsumeAudioPollDeltaMicros()
     // kMaxBlocksPerTick per pass. Never return early on a zero delta: two scheduler passes
     // can land in the same microsecond and the backlog still needs servicing.
     constexpr std::chrono::microseconds kMaxPollDelta{100'000};
+
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        static thread_local uint64_t lastVirtualPollMicros =
+            mkw::netplay::GetVirtualMicroseconds();
+        const uint64_t nowMicros = mkw::netplay::GetVirtualMicroseconds();
+        if (nowMicros < lastVirtualPollMicros) {
+            lastVirtualPollMicros = nowMicros;
+            return 0;
+        }
+        const uint64_t elapsedMicros = nowMicros - lastVirtualPollMicros;
+        if (elapsedMicros > static_cast<uint64_t>(kMaxPollDelta.count())) {
+            lastVirtualPollMicros = nowMicros;
+            return kMaxPollDelta.count();
+        }
+        lastVirtualPollMicros = nowMicros;
+        return static_cast<int64_t>(elapsedMicros);
+    }
 
     const Clock::time_point now = Clock::now();
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - lastPoll);
