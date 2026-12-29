@@ -77,6 +77,16 @@ struct PolicyState {
     Mtx34 last_scene_view = kIdentityView;
     uint32_t last_cam_addr = 0;
     bool last_scene_view_valid = false;
+    // Netplay split-screen panes (Phase 4): per-pane camera captured this guest frame
+    // (pane_captured reset each frame in MkwVRFirstPersonCommit). split_axis: 1 = vertical
+    // left/right (the WSR 2P default), 0 = horizontal top/bottom; updated from viewport geometry.
+    Mtx34 pane_view[2] = {kIdentityView, kIdentityView};
+    uint32_t pane_addr[2] = {};
+    bool pane_captured[2] = {};
+    uint32_t split_axis = 1;
+    // Archery (scene 6) turn tracking (Phase 3): distinct non-zero avatar pointers
+    // (*(0x806F6210) + 0x54) in first-seen order; cleared on scene change.
+    std::array<uint32_t, 4> arc_turn_avatars{};
     // Headset-driven game camera (WsrVRHeadsetCameraOverride): the game's own main camera as the
     // game set it (before the override), the frame it was last seen and its CameraData*.
     Mtx34 orig_main_view = kIdentityView;

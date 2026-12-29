@@ -95,6 +95,17 @@ struct PngRig {
     bool hitFaceSwing = false;
     float hitSpeedMps = 0.0f;  // paddle speed at that contact
     uint32_t staleLogs = 0u;
+    // Netplay 2P: the remote human's racket controller (the other player's), its replicated paddle
+    // pose (world frame, from the lockstep sport state) and its last paddle contact in that player's
+    // frame. All zero/false in 1P, where the opponent is the CPU.
+    uint32_t oppRacketCtl = 0u;
+    uint64_t oppOverrideFrame = 0u;
+    Mtx34 oppPaddleWorld{};
+    bool hasOppPaddleWorld = false;
+    detail::Vec3 oppHitFaceN{0.0f, 0.0f, 0.0f};
+    uint64_t oppHitFaceFrame = 0u;
+    bool oppHitFaceSwing = false;
+    float oppHitSpeedMps = 0.0f;
 };
 extern PngRig g_png;
 extern std::atomic<bool> g_pngFirstPerson;

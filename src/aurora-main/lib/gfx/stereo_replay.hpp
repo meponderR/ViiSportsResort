@@ -19,15 +19,41 @@ struct SubviewRect {
 };
 
 // MKW uses a top/bottom split for two screens and quadrants for three/four.
-// Coordinates belong to the displayed EFB region, including its crop origin.
-inline SubviewRect player_one_region(SubviewRect display, uint32_t players) noexcept {
-  if (players >= 2 && players <= 4) {
-    display.height *= 0.5f;
-    if (players >= 3) {
+// WSR 2P uses a left/right split (splitAxis 1). Coordinates belong to the
+// displayed EFB region, including its crop origin.
+inline SubviewRect player_region(SubviewRect display, uint32_t players, uint32_t playerIndex,
+                                 uint32_t splitAxis) noexcept {
+  if (players <= 1 || players > 4) {
+    return display;
+  }
+  playerIndex %= players;
+  if (players == 2) {
+    if (splitAxis == 1) {
       display.width *= 0.5f;
+      if (playerIndex == 1) {
+        display.left += display.width;
+      }
+    } else {
+      display.height *= 0.5f;
+      if (playerIndex == 1) {
+        display.top += display.height;
+      }
+    }
+  } else { // players == 3 || players == 4: quadrants.
+    display.width *= 0.5f;
+    display.height *= 0.5f;
+    if (playerIndex & 1) {
+      display.left += display.width;
+    }
+    if (playerIndex >= 2) {
+      display.top += display.height;
     }
   }
   return display;
+}
+
+inline SubviewRect player_one_region(SubviewRect display, uint32_t players) noexcept {
+  return player_region(display, players, 0, 0);
 }
 
 inline bool subviews_overlap(SubviewRect a, SubviewRect b) noexcept {
@@ -60,7 +86,8 @@ inline bool replay_player_one_draw(SubviewRect viewport, SubviewRect playerRegio
 // rectangles/lines at the split boundaries and complete masks of other
 // players' panes, whether textured or not. Full-frame fades and small HUD
 // backgrounds must remain visible.
-inline bool is_split_screen_furniture(SubviewRect bounds, SubviewRect display, uint32_t players) noexcept {
+inline bool is_split_screen_furniture(SubviewRect bounds, SubviewRect display, uint32_t players,
+                                      uint32_t splitAxis = 0) noexcept {
   if (players < 2 || players > 4 || display.width <= 0.f || display.height <= 0.f)
     return false;
   const float x = (bounds.left - display.left) / display.width;
@@ -73,6 +100,11 @@ inline bool is_split_screen_furniture(SubviewRect bounds, SubviewRect display, u
     return true;
   if (players >= 3 && w <= tolerance && h >= 0.45f && near(x + w * 0.5f, 0.5f))
     return true;
+  if (players == 2 && splitAxis == 1) {
+    if (w <= tolerance && h >= 0.45f && near(x + w * 0.5f, 0.5f))
+      return true;
+    return near(w, 0.5f) && near(h, 1.f) && (near(x, 0.f) || near(x, 0.5f));
+  }
   if (players == 2)
     return near(x, 0.f) && near(y, 0.5f) && near(w, 1.f) && near(h, 0.5f);
   return near(w, 0.5f) && near(h, 0.5f) &&

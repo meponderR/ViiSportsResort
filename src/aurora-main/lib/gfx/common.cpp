@@ -395,10 +395,18 @@ struct LateStereoData {
 static std::atomic_uint64_t g_replayBufferGeneration{0};
 static LateStereoData g_pendingLateStereo;
 static uint32_t g_stereoLocalPlayerCount = 1;
+static uint32_t g_stereoLocalPlayerIndex = 0;
+static uint32_t g_stereoSplitAxis = 0;
 
 void set_stereo_local_player_count(uint32_t count) noexcept {
   g_stereoLocalPlayerCount = count >= 1 && count <= 4 ? count : 1;
 }
+
+void set_stereo_local_player_index(uint32_t index) noexcept {
+  g_stereoLocalPlayerIndex = index <= 3 ? index : 0;
+}
+
+void set_stereo_split_axis(uint32_t axis) noexcept { g_stereoSplitAxis = axis == 1 ? 1 : 0; }
 
 static std::array<float, 16> g_stereoExcludedSubviews{};
 static uint32_t g_stereoExcludedSubviewCount = 0;
@@ -414,6 +422,8 @@ struct SealedFrameData {
   std::vector<RenderPass> passes;
   LateStereoData stereo;
   uint32_t localPlayerCount = 1;
+  uint32_t localPlayerIndex = 0;
+  uint32_t splitAxis = 0;
   std::array<float, 16> excludedSubviews{};
   uint32_t excludedSubviewCount = 0;
   // The immersive window's screen as this frame's 2D layer was placed on it.
@@ -2006,9 +2016,9 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
   const StereoDisplaySource displaySource = stereo_display_source(g_renderPasses);
   const ClipRect displayRegion = displaySource.region;
   const bool multiplayer = g_stereoLocalPlayerCount > 1;
-  const auto playerRegion = stereo_replay::player_one_region(
+  const auto playerRegion = stereo_replay::player_region(
       {float(displayRegion.x), float(displayRegion.y), float(displayRegion.width), float(displayRegion.height)},
-      g_stereoLocalPlayerCount);
+      g_stereoLocalPlayerCount, g_stereoLocalPlayerIndex, g_stereoSplitAxis);
   // This is the producer-side preparation path; eye replay can query the pure
   // helper concurrently without touching this diagnostic state.
   log_stereo_display_source_region(displayRegion, displaySource.foundDisplayCopy);
@@ -2208,9 +2218,16 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
         stageSharedPair(draw);
         continue;
       }
-      // Pane-local HUD coordinates expand with P1. Shared race/pause overlays
-      // retain their full-screen layout on the virtual screen.
-      const bool playerLocal = multiplayer && stereo_replay::subview_contains(playerRegion, viewportRect);
+      // Pane-local HUD coordinates expand with the selected local player. Shared race/pause overlays
+      // retain their full-screen layout on the virtual screen. An orthographic draw whose bounds lie
+      // wholly inside the pane expands too, even under a full-display viewport: write_stereo_uniform
+      // then remaps its viewport-local NDC against the pane (make_hud_ndc_remap), so it fills the eye
+      // instead of staying squeezed in the pane. 1P never reaches here (multiplayer is false).
+      const bool playerLocal =
+          multiplayer &&
+          (stereo_replay::subview_contains(playerRegion, viewportRect) ||
+           (!layout.perspective && !layout.nativeEfbEffect && draw.screenRect &&
+            stereo_replay::subview_contains(playerRegion, *draw.screenRect)));
       const ClipRect uniformRegion = playerLocal ? ClipRect{int32_t(playerRegion.left), int32_t(playerRegion.top),
                                                             int32_t(playerRegion.width), int32_t(playerRegion.height)}
                                                  : displayRegion;
@@ -2604,6 +2621,8 @@ struct RenderInvocation {
   bool multiview = false;
   ClipRect replaySourceRegion{};
   uint32_t localPlayerCount = 1;
+  uint32_t localPlayerIndex = 0;
+  uint32_t splitAxis = 0;
   // Normalized display-frame rectangles whose draws this eye replay skips (see
   // aurora_set_stereo_excluded_subviews); null when none.
   const std::array<float, 16>* excludedSubviews = nullptr;
@@ -3077,6 +3096,10 @@ void seal_frame(SealedFrame& out) noexcept {
   out.data().stereo = std::move(g_pendingLateStereo);
   out.data().localPlayerCount = g_stereoLocalPlayerCount;
   g_stereoLocalPlayerCount = 1;
+  out.data().localPlayerIndex = g_stereoLocalPlayerIndex;
+  g_stereoLocalPlayerIndex = 0;
+  out.data().splitAxis = g_stereoSplitAxis;
+  g_stereoSplitAxis = 0;
   out.data().excludedSubviews = g_stereoExcludedSubviews;
   out.data().excludedSubviewCount = g_stereoExcludedSubviewCount;
   g_stereoExcludedSubviewCount = 0;
@@ -3314,6 +3337,8 @@ void render_stereo_eye(SealedFrame& frame, wgpu::CommandEncoder& cmd, const Ster
                   .target = &stereoFrame.eyes[eye].target,
                   .replaySourceRegion = displaySource.region,
                   .localPlayerCount = frame.data().localPlayerCount,
+                  .localPlayerIndex = frame.data().localPlayerIndex,
+                  .splitAxis = frame.data().splitAxis,
                   .excludedSubviews = &frame.data().excludedSubviews,
                   .excludedSubviewCount = frame.data().excludedSubviewCount,
                   .replayLastPass = lastPass,
@@ -3391,6 +3416,8 @@ void render_stereo_eyes_multiview(SealedFrame& frame, wgpu::CommandEncoder& cmd,
                   .multiview = true,
                   .replaySourceRegion = displaySource.region,
                   .localPlayerCount = frame.data().localPlayerCount,
+                  .localPlayerIndex = frame.data().localPlayerIndex,
+                  .splitAxis = frame.data().splitAxis,
                   .excludedSubviews = &frame.data().excludedSubviews,
                   .excludedSubviewCount = frame.data().excludedSubviewCount,
                   .replayLastPass = lastPass,
@@ -4058,8 +4085,9 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
   const auto targetSize = overrideTarget ? invocation.target->size : sourceSize;
   const bool multiplayer = overrideTarget && invocation.localPlayerCount > 1;
   const auto& display = invocation.replaySourceRegion;
-  const auto playerRegion = stereo_replay::player_one_region(
-      {float(display.x), float(display.y), float(display.width), float(display.height)}, invocation.localPlayerCount);
+  const auto playerRegion = stereo_replay::player_region(
+      {float(display.x), float(display.y), float(display.width), float(display.height)}, invocation.localPlayerCount,
+      invocation.localPlayerIndex, invocation.splitAxis);
   stereo_replay::SubviewRect sourceViewport{0.f, 0.f, float(sourceSize.width), float(sourceSize.height)};
   auto sourceScissor = sourceViewport;
   // Picture-in-picture insets the producer asked the eyes to leave out, in source pixels.
@@ -4319,7 +4347,7 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
         if (multiplayer && draw.gx.screenRect &&
             stereo_replay::is_split_screen_furniture(
                 *draw.gx.screenRect, {float(display.x), float(display.y), float(display.width), float(display.height)},
-                invocation.localPlayerCount)) {
+                invocation.localPlayerCount, invocation.splitAxis)) {
           break;
         }
         if (excludedRectCount != 0 &&

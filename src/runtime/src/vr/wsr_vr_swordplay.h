@@ -39,6 +39,37 @@ struct SwordplayRig {
     uint32_t p1Sword1Addr = 0;
     uint32_t oppFighterAddr = 0;
     uint32_t oppStagePosAddr = 0;
+    // Netplay 2P: the opponent fighter's full pointers (the remote human in simultaneous Duel /
+    // Speed Slice). In 1P these stay zero and the opponent remains the CPU fighter above.
+    uint32_t oppModelAddr = 0;
+    uint32_t oppInputAddr = 0;
+    uint32_t oppMoveAddr = 0;
+    uint32_t oppSwordColAddr = 0;
+    uint32_t oppSwordMotionAddr = 0;
+    uint32_t oppSword0Addr = 0;
+    uint32_t oppSword1Addr = 0;
+    uint32_t oppActiveSwordAddr = 0;
+    bool hasOppVrSword = false;
+    Mtx34 oppVrSwordMtx{};
+    detail::Vec3 oppPrevVrSwordTip{};
+    bool hasOppPrevVrSwordTip = false;
+    float oppVrSwingPower = 0.0f;
+    int32_t oppVrHitCooldownFrames = 0;
+    // Netplay 2P: last local sword matrix/guard published by the sword-column hook, re-published
+    // combined with the stage XZ by the StagePos hook (PublishLocalVrSportState replaces the whole
+    // sport state, so either hook order within a frame keeps one complete packet).
+    Mtx34 p1VrSwordMtx{};
+    bool hasP1VrSword = false;
+    uint16_t p1NetSportExtraButtons = 0;
+    // Netplay 2P canonical bind latch: the first StagePos seen for each bound fighter, so the
+    // local/remote assignment is made from the fighters' initial marks (Duel: z sign; Speed
+    // Slice side by side: x sign) and never flips when a fighter walks across the centre.
+    uint32_t netP1InitFighterAddr = 0;
+    detail::Vec3 netP1InitPos{};
+    bool netP1InitValid = false;
+    uint32_t netOppInitFighterAddr = 0;
+    detail::Vec3 netOppInitPos{};
+    bool netOppInitValid = false;
     bool loggedEngineBind = false;
     bool isKnockedOff = false;
     bool wasKnockedOff = false;

@@ -12,6 +12,8 @@
 #include "wsr_vr_policy_internal.h"
 #include "wsr_vr_swordplay.h"
 
+#include "netplay/wsr_netplay.h"
+
 #include "memory.h"
 #include "runtime_config.h"
 
@@ -25,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <utility>
 
 void GxDiagArmAtlasLogging() noexcept; // TEMP, gx_copy.cpp
 
@@ -80,6 +83,12 @@ void ResetSwordplayRoundState(Rig& rig, const char* why) noexcept {
     rig.vrSwingPower = 0.0f;
     rig.vrHitCooldownFrames = 0;
     rig.hasPrevVrSwordTip = false;
+    rig.oppVrSwingPower = 0.0f;
+    rig.oppVrHitCooldownFrames = 0;
+    rig.hasOppPrevVrSwordTip = false;
+    rig.hasOppVrSword = false;
+    rig.hasP1VrSword = false;
+    rig.p1NetSportExtraButtons = 0;
     std::fprintf(stderr, "[wsr-vr] swordplay new round (%s) -> thumbstick locked until Fight\n", why);
 }
 
@@ -113,6 +122,119 @@ bool ComputeVrSwordWorldMtx(const detail::Vec3& eyePos, float yaw, float upm, Mt
     const Mtx34 wHand = MulMtx34(vVrInv, seatFromHand);
     outSword = MulMtx34(wHand, kSwordGripFromModel);
     return true;
+}
+
+// Netplay 2P simultaneous sport rigs: every 2P branch below is gated on this, so offline 1P
+// (netplay off, or fewer than two players) keeps its exact previous behaviour.
+inline bool SwfNet2pActive() noexcept {
+    return mkw::netplay::IsNetplayEnabled() && mkw::netplay::PlayerCount() >= 2u;
+}
+
+// One fighter's engine pointers as latched by WsrVRObserveSwfFighterCalc.
+struct SwfBindAddrs {
+    uint32_t fighter = 0;
+    uint32_t model = 0;
+    uint32_t input = 0;
+    uint32_t stagePos = 0;
+    uint32_t move = 0;
+    uint32_t swordCol = 0;
+    uint32_t swordMotion = 0;
+    uint32_t physics = 0;
+    uint32_t activeSword = 0;
+    uint32_t sword0 = 0;
+    uint32_t sword1 = 0;
+};
+
+// Caller holds g_policy_mutex. The P1 transient state is cleared whenever the local fighter
+// occupant changes (mirrors the offline lower-sword rebind in WsrVRObserveSwfFighterCalc).
+void SwfResetP1TransientLocked(SwordplayRig& rig) noexcept {
+    rig.hasP1Origin = false;
+    rig.hasLastWrittenXZ = false;
+    rig.knockbackFrames = 0;
+    rig.vrSwingPower = 0.0f;
+    rig.vrHitCooldownFrames = 0;
+    rig.hasPrevVrSwordTip = false;
+    rig.hasBaseYaw = false;
+    rig.loggedEngineBind = false;
+}
+
+void SwfBindLocalLocked(SwordplayRig& rig, const SwfBindAddrs& b) noexcept {
+    rig.p1FighterAddr = b.fighter;
+    rig.p1ModelAddr = b.model;
+    rig.p1InputAddr = b.input;
+    rig.p1StagePosAddr = b.stagePos;
+    rig.p1MoveAddr = b.move;
+    rig.p1SwordColAddr = b.swordCol;
+    rig.p1SwordMotionAddr = b.swordMotion;
+    rig.p1PhysicsAddr = b.physics;
+    rig.p1ActiveSwordAddr = b.activeSword;
+    rig.p1Sword0Addr = b.sword0;
+    rig.p1Sword1Addr = b.sword1;
+}
+
+void SwfBindOppLocked(SwordplayRig& rig, const SwfBindAddrs& b) noexcept {
+    rig.oppFighterAddr = b.fighter;
+    rig.oppModelAddr = b.model;
+    rig.oppInputAddr = b.input;
+    rig.oppStagePosAddr = b.stagePos;
+    rig.oppMoveAddr = b.move;
+    rig.oppSwordColAddr = b.swordCol;
+    rig.oppSwordMotionAddr = b.swordMotion;
+    rig.oppPhysicsAddr = b.physics;
+    rig.oppActiveSwordAddr = b.activeSword;
+    rig.oppSword0Addr = b.sword0;
+    rig.oppSword1Addr = b.sword1;
+}
+
+void SwfMoveP1ToOppLocked(SwordplayRig& rig) noexcept {
+    rig.oppFighterAddr = rig.p1FighterAddr;
+    rig.oppModelAddr = rig.p1ModelAddr;
+    rig.oppInputAddr = rig.p1InputAddr;
+    rig.oppStagePosAddr = rig.p1StagePosAddr;
+    rig.oppMoveAddr = rig.p1MoveAddr;
+    rig.oppSwordColAddr = rig.p1SwordColAddr;
+    rig.oppSwordMotionAddr = rig.p1SwordMotionAddr;
+    rig.oppPhysicsAddr = rig.p1PhysicsAddr;
+    rig.oppActiveSwordAddr = rig.p1ActiveSwordAddr;
+    rig.oppSword0Addr = rig.p1Sword0Addr;
+    rig.oppSword1Addr = rig.p1Sword1Addr;
+    rig.netOppInitFighterAddr = rig.netP1InitFighterAddr;
+    rig.netOppInitPos = rig.netP1InitPos;
+    rig.netOppInitValid = rig.netP1InitValid;
+}
+
+void SwfMoveOppToP1Locked(SwordplayRig& rig) noexcept {
+    rig.p1FighterAddr = rig.oppFighterAddr;
+    rig.p1ModelAddr = rig.oppModelAddr;
+    rig.p1InputAddr = rig.oppInputAddr;
+    rig.p1StagePosAddr = rig.oppStagePosAddr;
+    rig.p1MoveAddr = rig.oppMoveAddr;
+    rig.p1SwordColAddr = rig.oppSwordColAddr;
+    rig.p1SwordMotionAddr = rig.oppSwordMotionAddr;
+    rig.p1PhysicsAddr = rig.oppPhysicsAddr;
+    rig.p1ActiveSwordAddr = rig.oppActiveSwordAddr;
+    rig.p1Sword0Addr = rig.oppSword0Addr;
+    rig.p1Sword1Addr = rig.oppSword1Addr;
+    rig.netP1InitFighterAddr = rig.netOppInitFighterAddr;
+    rig.netP1InitPos = rig.netOppInitPos;
+    rig.netP1InitValid = rig.netOppInitValid;
+}
+
+void SwfSwapP1OppLocked(SwordplayRig& rig) noexcept {
+    std::swap(rig.p1FighterAddr, rig.oppFighterAddr);
+    std::swap(rig.p1ModelAddr, rig.oppModelAddr);
+    std::swap(rig.p1InputAddr, rig.oppInputAddr);
+    std::swap(rig.p1StagePosAddr, rig.oppStagePosAddr);
+    std::swap(rig.p1MoveAddr, rig.oppMoveAddr);
+    std::swap(rig.p1SwordColAddr, rig.oppSwordColAddr);
+    std::swap(rig.p1SwordMotionAddr, rig.oppSwordMotionAddr);
+    std::swap(rig.p1PhysicsAddr, rig.oppPhysicsAddr);
+    std::swap(rig.p1ActiveSwordAddr, rig.oppActiveSwordAddr);
+    std::swap(rig.p1Sword0Addr, rig.oppSword0Addr);
+    std::swap(rig.p1Sword1Addr, rig.oppSword1Addr);
+    std::swap(rig.netP1InitFighterAddr, rig.netOppInitFighterAddr);
+    std::swap(rig.netP1InitPos, rig.netOppInitPos);
+    std::swap(rig.netP1InitValid, rig.netOppInitValid);
 }
 
 }  // namespace
@@ -175,6 +297,10 @@ void WsrVRRecenterSwordplayRig() noexcept {
     g_policy.swordplay_rig.unlockArmFrames = 0;
     g_policy.swordplay_rig.wasOppKnockedOff = false;
     g_policy.swordplay_rig.oppPhysicsAddr = 0;
+    g_policy.swordplay_rig.hasOppVrSword = false;
+    g_policy.swordplay_rig.hasOppPrevVrSwordTip = false;
+    g_policy.swordplay_rig.oppVrSwingPower = 0.0f;
+    g_policy.swordplay_rig.oppVrHitCooldownFrames = 0;
     g_policy.swordplay_rig.hasSsObject = false;
     g_policy.swordplay_rig.hasSsEye = false;
     g_policy.swordplay_rig.ssGroups = {};
@@ -539,7 +665,91 @@ void WsrVRObserveSwfFighterCalc(uint32_t fighterAddr) noexcept {
     const bool isLowerSword = (sword0Addr != 0u && rig.p1Sword0Addr != 0u)
                                   ? (sword0Addr < rig.p1Sword0Addr)
                                   : (fighterAddr > rig.p1FighterAddr);
-    if (rig.p1FighterAddr == 0u) {
+    // Netplay 2P: bind by canonical slot from the initial StagePos (the netP1InitPos/netOppInitPos
+    // latch in the rig): Duel slot 0 starts at stagePos.z < 0 and slot 1 at z > 0; Speed Slice
+    // (side by side) slot 0 starts at stagePos.x < 0 and slot 1 at x > 0. The fighter whose
+    // canonical slot is the local player becomes p1*; the other becomes opp* with its full pointer
+    // set. Memory address order (the offline rule below) cannot make that mapping: the two
+    // instances allocate the fighters in opposite order. Showdown keeps the offline rule.
+    const bool net2p = SwfNet2pActive() && !rig.showdown && stagePosAddr != 0u &&
+                       Memory::Contains(stagePosAddr + 12u, 12u);
+    if (net2p) {
+        const SwfBindAddrs bind{fighterAddr, modelAddr, inputAddr, stagePosAddr, moveAddr, swordColAddr,
+                                swordMotionAddr, physicsAddr, Memory::Read32(modelAddr + 64u), sword0Addr,
+                                Memory::Read32(modelAddr + 72u)};
+        const detail::Vec3 stagePosNow{Memory::ReadFloat32(stagePosAddr + 12u),
+                                       Memory::ReadFloat32(stagePosAddr + 16u),
+                                       Memory::ReadFloat32(stagePosAddr + 20u)};
+        const uint32_t localIdx = mkw::netplay::LocalPlayerIndex();
+        const bool isP1 = rig.p1FighterAddr != 0u && fighterAddr == rig.p1FighterAddr;
+        const bool isOpp = rig.oppFighterAddr != 0u && fighterAddr == rig.oppFighterAddr;
+        if (isP1 && (!rig.netP1InitValid || rig.netP1InitFighterAddr != fighterAddr)) {
+            rig.netP1InitFighterAddr = fighterAddr;
+            rig.netP1InitPos = stagePosNow;
+            rig.netP1InitValid = true;
+        }
+        if (isOpp && (!rig.netOppInitValid || rig.netOppInitFighterAddr != fighterAddr)) {
+            rig.netOppInitFighterAddr = fighterAddr;
+            rig.netOppInitPos = stagePosNow;
+            rig.netOppInitValid = true;
+        }
+        const detail::Vec3 myInit = isP1 ? rig.netP1InitPos : (isOpp ? rig.netOppInitPos : stagePosNow);
+        // Axis: the recorded initial pair decides side by side (|dz| < 4 and |dx| > 8, the same
+        // geometry the policy rig uses); until both marks are recorded, rig.sideBySide decides.
+        bool useX = rig.sideBySide;
+        if (rig.netP1InitValid && rig.netOppInitValid) {
+            const float dx = rig.netP1InitPos.x - rig.netOppInitPos.x;
+            const float dz = rig.netP1InitPos.z - rig.netOppInitPos.z;
+            useX = std::fabs(dz) < 4.0f && std::fabs(dx) > 8.0f;
+        }
+        const float along = useX ? myInit.x : myInit.z;
+        const float across = useX ? myInit.z : myInit.x;
+        const uint32_t mySlot = along < 0.0f ? 0u : (along > 0.0f ? 1u : (across < 0.0f ? 0u : 1u));
+        const bool wantLocal = mySlot == localIdx;
+        if ((isP1 && wantLocal) || (isOpp && !wantLocal)) {
+            if (wantLocal) {
+                SwfBindLocalLocked(rig, bind);
+            } else {
+                SwfBindOppLocked(rig, bind);
+            }
+        } else if (isP1 || isOpp) {
+            // Bound to the wrong slot (the pair axis only became known once both initial marks were
+            // recorded): swap the slots, then refresh this fighter's pointers in its own slot.
+            if (rig.hasP1Origin) {
+                rig.oppPos = rig.p1Origin;
+                rig.hasOppMii = true;
+            }
+            SwfSwapP1OppLocked(rig);
+            SwfResetP1TransientLocked(rig);
+            if (wantLocal) {
+                SwfBindLocalLocked(rig, bind);
+            } else {
+                SwfBindOppLocked(rig, bind);
+            }
+        } else if (wantLocal) {
+            if (rig.p1FighterAddr != 0u) {
+                if (rig.hasP1Origin) {
+                    rig.oppPos = rig.p1Origin;
+                    rig.hasOppMii = true;
+                }
+                SwfMoveP1ToOppLocked(rig);
+            }
+            SwfResetP1TransientLocked(rig);
+            SwfBindLocalLocked(rig, bind);
+            rig.netP1InitFighterAddr = fighterAddr;
+            rig.netP1InitPos = stagePosNow;
+            rig.netP1InitValid = true;
+        } else {
+            if (rig.oppFighterAddr != 0u) {
+                SwfMoveOppToP1Locked(rig);
+                SwfResetP1TransientLocked(rig);
+            }
+            SwfBindOppLocked(rig, bind);
+            rig.netOppInitFighterAddr = fighterAddr;
+            rig.netOppInitPos = stagePosNow;
+            rig.netOppInitValid = true;
+        }
+    } else if (rig.p1FighterAddr == 0u) {
         rig.p1FighterAddr = fighterAddr;
         rig.p1ModelAddr = modelAddr;
         rig.p1InputAddr = inputAddr;
@@ -708,6 +918,19 @@ bool WsrVRSwfIsPlayer(uint32_t fighter, float& swingPower) noexcept {
     swingPower = rig.vrSwingPower;
     return rig.p1FighterAddr == fighter && rig.hasRigPose && !rig.sideBySide && rig.hasPrevVrSwordTip;
 }
+// Swordplay netplay 2P: `fighter` is the remote human (the other canonical slot), with its tracked
+// sword's swing power, mirrored from the local check above. Always false offline.
+bool WsrVRSwfIsRemoteHuman(uint32_t fighter, float& swingPower) noexcept {
+    swingPower = 0.0f;
+    if (fighter == 0u || !SwfNet2pActive() || !WsrVRSwfFirstPersonActive()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_policy_mutex);
+    const auto& rig = g_policy.swordplay_rig;
+    swingPower = rig.oppVrSwingPower;
+    return rig.oppFighterAddr == fighter && rig.hasRigPose && !rig.sideBySide && rig.hasOppVrSword &&
+           rig.hasOppPrevVrSwordTip;
+}
 
 void WsrVRObserveSwfStandMiiAtlas(uint32_t thisAddr, uint32_t sdaBase) noexcept {
     // TEMP diagnostic. Gate values read exactly as func_8062A0A4 does: byte at 0x807CF5F0
@@ -808,15 +1031,74 @@ void WsrVRObserveSwfStagePos(uint32_t stagePosAddr) noexcept {
     uint32_t moveAddr = 0u;
     bool syncMoveHistory = false;
     bool doOverride = false;
+    Mtx34 pubSwordMtx{};
+    bool hasPubSword = false;
+    float pubSwing = 0.0f;
+    uint16_t pubExtraButtons = 0u;
+
+    // Netplay 2P opponent: replicate the remote player's stage XZ (its VR walking/room-scale
+    // movement, published with kSportFlagHasStageXz) into its StagePos/Move, exactly as the local
+    // override below writes P1's, so the remote Mii stands where its headset is on both boxes.
+    // Offline this is the previous one-line oppPos latch.
+    {
+        uint32_t oppMoveAddr = 0u;
+        uint32_t oppPhysicsAddr = 0u;
+        bool isOpp = false;
+        {
+            std::lock_guard<std::mutex> lock(g_policy_mutex);
+            auto& rig = g_policy.swordplay_rig;
+            if (stagePosAddr == rig.oppStagePosAddr && rig.oppStagePosAddr != 0u) {
+                isOpp = true;
+                rig.oppPos = curPos;
+                rig.hasOppMii = true;
+                oppMoveAddr = rig.oppMoveAddr;
+                oppPhysicsAddr = rig.oppPhysicsAddr;
+            }
+        }
+        if (isOpp) {
+            if (SwfNet2pActive()) {
+                mkw::netplay::NetPlayerInput remoteNet{};
+                const uint32_t remoteIdx = 1u - static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex());
+                if (mkw::netplay::ReadSlotInput(remoteIdx, remoteNet) &&
+                    (remoteNet.vr_sport_flags & mkw::netplay::kSportFlagHasStageXz) != 0 &&
+                    detail::IsFiniteFloat(&remoteNet.stage_xz[0]) &&
+                    detail::IsFiniteFloat(&remoteNet.stage_xz[1])) {
+                    const float remoteX = remoteNet.stage_xz[0];
+                    const float remoteZ = remoteNet.stage_xz[1];
+                    Memory::WriteFloat32(stagePosAddr + 12u, remoteX);
+                    Memory::WriteFloat32(stagePosAddr + 20u, remoteZ);
+                    Memory::WriteFloat32(stagePosAddr + 60u, 0.0f);
+                    Memory::WriteFloat32(stagePosAddr + 64u, 0.0f);
+                    Memory::WriteFloat32(stagePosAddr + 68u, 0.0f);
+                    if (oppMoveAddr != 0u && Memory::Contains(oppMoveAddr + 12u, 112u)) {
+                        Memory::WriteFloat32(oppMoveAddr + 12u, remoteX);
+                        Memory::WriteFloat32(oppMoveAddr + 20u, remoteZ);
+                        // History only while grounded (not knocked off), as for P1 below.
+                        const bool oppGrounded = oppPhysicsAddr != 0u &&
+                                                 Memory::Contains(oppPhysicsAddr + 16u, 4u) &&
+                                                 Memory::Read32(oppPhysicsAddr + 16u) == 0u;
+                        if (oppGrounded) {
+                            Memory::WriteFloat32(oppMoveAddr + 72u, remoteX);
+                            Memory::WriteFloat32(oppMoveAddr + 80u, remoteZ);
+                            Memory::WriteFloat32(oppMoveAddr + 84u, remoteX);
+                            Memory::WriteFloat32(oppMoveAddr + 92u, remoteZ);
+                            Memory::WriteFloat32(oppMoveAddr + 112u, remoteX);
+                            Memory::WriteFloat32(oppMoveAddr + 120u, remoteZ);
+                        }
+                    }
+                    std::lock_guard<std::mutex> lock(g_policy_mutex);
+                    auto& rig = g_policy.swordplay_rig;
+                    rig.oppPos = {remoteX, curPos.y, remoteZ};
+                    rig.hasOppMii = true;
+                }
+            }
+            return;
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_policy_mutex);
         auto& rig = g_policy.swordplay_rig;
-        if (stagePosAddr == rig.oppStagePosAddr) {
-            rig.oppPos = curPos;
-            rig.hasOppMii = true;
-            return;
-        }
         if (stagePosAddr != rig.p1StagePosAddr) {
             return;
         }
@@ -885,6 +1167,10 @@ void WsrVRObserveSwfStagePos(uint32_t stagePosAddr) noexcept {
             walk = rig.walkOffset;
             yaw = rig.lastYaw;
             upm = rig.lastUnitsPerMeter;
+            pubSwordMtx = rig.p1VrSwordMtx;
+            hasPubSword = rig.hasP1VrSword;
+            pubSwing = rig.vrSwingPower;
+            pubExtraButtons = rig.p1NetSportExtraButtons;
             syncMoveHistory = (rig.knockbackFrames == 0);
             doOverride = true;
         } else {
@@ -908,8 +1194,30 @@ void WsrVRObserveSwfStagePos(uint32_t stagePosAddr) noexcept {
         irlX = c * hx + s * hz;
         irlZ = -s * hx + c * hz;
     }
-    const float targetX = origin.x + walk.x + irlX;
-    const float targetZ = origin.z + walk.z + irlZ;
+    float targetX = origin.x + walk.x + irlX;
+    float targetZ = origin.z + walk.z + irlZ;
+
+    if (SwfNet2pActive()) {
+        // Publish this instance's VR stage XZ for the lockstep packet, then take the echoed
+        // (delayed, identical on both instances) value back over our own computed target, so the
+        // two boxes write the same StagePos/Move bytes for the local fighter.
+        const float stageArr[2] = {targetX, targetZ};
+        uint8_t sportFlags = mkw::netplay::kSportFlagHasStageXz;
+        if (hasPubSword) {
+            sportFlags = static_cast<uint8_t>(sportFlags | mkw::netplay::kSportFlagHasMtx |
+                                              mkw::netplay::kSportFlagHasSwing);
+        }
+        mkw::netplay::PublishLocalVrSportState(sportFlags, hasPubSword ? pubSwordMtx.data() : nullptr, stageArr,
+                                               pubSwing, nullptr, yaw, upm, mkw::netplay::kExtraBtnGuard,
+                                               static_cast<uint16_t>(pubExtraButtons & mkw::netplay::kExtraBtnGuard));
+        mkw::netplay::NetPlayerInput localNet{};
+        if (mkw::netplay::ReadSlotInput(mkw::netplay::LocalPlayerIndex(), localNet) &&
+            (localNet.vr_sport_flags & mkw::netplay::kSportFlagHasStageXz) != 0 &&
+            detail::IsFiniteFloat(&localNet.stage_xz[0]) && detail::IsFiniteFloat(&localNet.stage_xz[1])) {
+            targetX = localNet.stage_xz[0];
+            targetZ = localNet.stage_xz[1];
+        }
+    }
 
     Memory::WriteFloat32(stagePosAddr + 12u, targetX);
     Memory::WriteFloat32(stagePosAddr + 20u, targetZ);
@@ -954,6 +1262,20 @@ void WsrVRObserveSwfSwordColUpdate(uint32_t swordColAddr) noexcept {
     bool hasPrevTip = false;
     bool shouldOverride = false;
     bool speedSlice = false;
+    // Netplay 2P: the remote human's sword column and the stage XZ re-published with the sword.
+    const bool net2p = SwfNet2pActive();
+    const uint32_t localIdx = net2p ? static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex()) : 0u;
+    bool isOpp = false;
+    uint32_t oppFighterAddr = 0u;
+    uint32_t oppInputAddr = 0u;
+    uint32_t oppSwordMotionAddr = 0u;
+    detail::Vec3 oppPrevTip{};
+    bool hasOppPrevTip = false;
+    float oppSwingPower = 0.0f;
+    int32_t oppHitCooldown = 0;
+    float pubStageX = 0.0f;
+    float pubStageZ = 0.0f;
+    bool hasPubStage = false;
 
     {
         std::lock_guard<std::mutex> lock(g_policy_mutex);
@@ -972,8 +1294,127 @@ void WsrVRObserveSwfSwordColUpdate(uint32_t swordColAddr) noexcept {
             prevTip = rig.prevVrSwordTip;
             hasPrevTip = rig.hasPrevVrSwordTip;
             speedSlice = rig.sideBySide;
+            pubStageX = rig.lastWrittenX;
+            pubStageZ = rig.lastWrittenZ;
+            hasPubStage = rig.hasLastWrittenXZ;
             shouldOverride = true;
+        } else if (net2p && rig.oppSwordColAddr != 0u && swordColAddr == rig.oppSwordColAddr) {
+            isOpp = true;
+            oppFighterAddr = rig.oppFighterAddr;
+            oppInputAddr = rig.oppInputAddr;
+            oppSwordMotionAddr = rig.oppSwordMotionAddr;
+            oppPrevTip = rig.oppPrevVrSwordTip;
+            hasOppPrevTip = rig.hasOppPrevVrSwordTip;
+            oppSwingPower = rig.oppVrSwingPower;
+            oppHitCooldown = rig.oppVrHitCooldownFrames;
+            speedSlice = rig.sideBySide;
         }
+    }
+
+    if (isOpp) {
+        // Netplay 2P remote sword: apply the remote player's published sword matrix, swing and
+        // guard symmetrically to the local path below, so both boxes run identical collision math
+        // for the remote fighter's blade.
+        mkw::netplay::NetPlayerInput remoteNet{};
+        const uint32_t remoteIdx = 1u - localIdx;
+        if (!mkw::netplay::ReadSlotInput(remoteIdx, remoteNet) ||
+            (remoteNet.vr_sport_flags & mkw::netplay::kSportFlagHasMtx) == 0) {
+            return;
+        }
+        Mtx34 wRemote{};
+        for (uint32_t i = 0; i < 12u; ++i) {
+            wRemote[i] = remoteNet.world_mtx[i];
+        }
+        if (!detail::IsFiniteMtx34(wRemote)) {
+            return;
+        }
+        Memory::WriteFloat32(swordColAddr + 12u, wRemote[3]);
+        Memory::WriteFloat32(swordColAddr + 16u, wRemote[7]);
+        Memory::WriteFloat32(swordColAddr + 20u, wRemote[11]);
+        Memory::WriteFloat32(swordColAddr + 24u, wRemote[0]);
+        Memory::WriteFloat32(swordColAddr + 28u, wRemote[4]);
+        Memory::WriteFloat32(swordColAddr + 32u, wRemote[8]);
+        Memory::WriteFloat32(swordColAddr + 36u, wRemote[1]);
+        Memory::WriteFloat32(swordColAddr + 40u, wRemote[5]);
+        Memory::WriteFloat32(swordColAddr + 44u, wRemote[9]);
+        Memory::WriteFloat32(swordColAddr + 48u, wRemote[2]);
+        Memory::WriteFloat32(swordColAddr + 52u, wRemote[6]);
+        Memory::WriteFloat32(swordColAddr + 56u, wRemote[10]);
+
+        const detail::Vec3 oppCurTip{wRemote[3] + wRemote[2] * 8.87f, wRemote[7] + wRemote[6] * 8.87f,
+                                     wRemote[11] + wRemote[10] * 8.87f};
+        float oppTipDelta = 0.0f;
+        if (hasOppPrevTip) {
+            const float dx = oppCurTip.x - oppPrevTip.x;
+            const float dy = oppCurTip.y - oppPrevTip.y;
+            const float dz = oppCurTip.z - oppPrevTip.z;
+            oppTipDelta = std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+        float rSwing = detail::IsFiniteFloat(&remoteNet.swing_power)
+                           ? std::max(0.0f, remoteNet.swing_power)
+                           : oppSwingPower;
+        const bool rGuard = (remoteNet.extra_buttons & mkw::netplay::kExtraBtnGuard) != 0;
+        const bool rAttacking = !rGuard && (speedSlice ? (oppTipDelta >= 0.10f || rSwing >= 4.0f)
+                                                       : (oppTipDelta >= 0.20f || rSwing >= 7.5f));
+
+        if (Memory::Contains(swordColAddr + 236u, 8u)) {
+            const uint32_t hitState = Memory::Read32(swordColAddr + 236u);
+            const uint32_t hitTarget = Memory::Read32(swordColAddr + 240u);
+            if (hitState != 0u || hitTarget != 0u) {
+                if (oppHitCooldown <= 0) {
+                    oppHitCooldown = 10;
+                } else {
+                    --oppHitCooldown;
+                    if (oppHitCooldown <= 0 || oppTipDelta < 0.08f) {
+                        Memory::Write32(swordColAddr + 236u, 0u);
+                        Memory::Write32(swordColAddr + 240u, 0u);
+                        oppHitCooldown = 0;
+                    }
+                }
+            } else {
+                oppHitCooldown = 0;
+            }
+        }
+
+        if (rAttacking) {
+            if (oppInputAddr != 0u && Memory::Contains(oppInputAddr + 12u, 52u)) {
+                Memory::Write32(oppInputAddr + 12u, 0u);
+                Memory::WriteFloat32(oppInputAddr + 60u, std::max(rSwing, 8.5f));
+            }
+            if (oppSwordMotionAddr != 0u && Memory::Contains(oppSwordMotionAddr + 260u, 36u)) {
+                Memory::Write32(oppSwordMotionAddr + 260u, 1u);
+                Memory::WriteFloat32(oppSwordMotionAddr + 292u, 0.25f);
+            }
+        } else if (speedSlice) {
+            if (oppSwordMotionAddr != 0u && Memory::Contains(oppSwordMotionAddr + 260u, 36u)) {
+                Memory::Write32(oppSwordMotionAddr + 260u, 0u);
+                Memory::WriteFloat32(oppSwordMotionAddr + 292u, 0.0f);
+            }
+        } else {
+            if (oppInputAddr != 0u && Memory::Contains(oppInputAddr + 12u, 4u)) {
+                Memory::Write32(oppInputAddr + 12u, 1u);
+            }
+            if (oppFighterAddr != 0u && Memory::Contains(oppFighterAddr + 28u, 4u)) {
+                Memory::Write32(oppFighterAddr + 28u, Memory::Read32(oppFighterAddr + 28u) | 128u);
+            }
+            if (oppSwordMotionAddr != 0u && Memory::Contains(oppSwordMotionAddr + 260u, 36u)) {
+                Memory::Write32(oppSwordMotionAddr + 260u, 0u);
+                Memory::WriteFloat32(oppSwordMotionAddr + 292u, 0.0f);
+            }
+            if (Memory::Contains(swordColAddr + 232u, 4u)) {
+                Memory::WriteFloat32(swordColAddr + 232u, 0.0f);
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(g_policy_mutex);
+        auto& rig = g_policy.swordplay_rig;
+        rig.oppVrSwordMtx = wRemote;
+        rig.hasOppVrSword = true;
+        rig.oppPrevVrSwordTip = oppCurTip;
+        rig.hasOppPrevVrSwordTip = true;
+        rig.oppVrSwingPower = rSwing;
+        rig.oppVrHitCooldownFrames = oppHitCooldown;
+        return;
     }
 
     if (!shouldOverride) {
@@ -985,25 +1426,9 @@ void WsrVRObserveSwfSwordColUpdate(uint32_t swordColAddr) noexcept {
         return;
     }
 
-    // Write 1:1 hilt pos (+12..20) and column-major MTX33 (+24..56) consumed by 0x80602768.
-    Memory::WriteFloat32(swordColAddr + 12u, wSword[3]);
-    Memory::WriteFloat32(swordColAddr + 16u, wSword[7]);
-    Memory::WriteFloat32(swordColAddr + 20u, wSword[11]);
-
-    Memory::WriteFloat32(swordColAddr + 24u, wSword[0]);
-    Memory::WriteFloat32(swordColAddr + 28u, wSword[4]);
-    Memory::WriteFloat32(swordColAddr + 32u, wSword[8]);
-
-    Memory::WriteFloat32(swordColAddr + 36u, wSword[1]);
-    Memory::WriteFloat32(swordColAddr + 40u, wSword[5]);
-    Memory::WriteFloat32(swordColAddr + 44u, wSword[9]);
-
-    Memory::WriteFloat32(swordColAddr + 48u, wSword[2]);
-    Memory::WriteFloat32(swordColAddr + 52u, wSword[6]);
-    Memory::WriteFloat32(swordColAddr + 56u, wSword[10]);
-
-    // Blade length 8.87 along +Z verified from Common.carc WS2_swf_sword.
-    const detail::Vec3 curTip{
+    // Blade length 8.87 along +Z verified from Common.carc WS2_swf_sword. (The matrix itself is
+    // written below, after the netplay echo has had its say; the guest write order is unchanged.)
+    detail::Vec3 curTip{
         wSword[3] + wSword[2] * 8.87f,
         wSword[7] + wSword[6] * 8.87f,
         wSword[11] + wSword[10] * 8.87f,
@@ -1015,6 +1440,86 @@ void WsrVRObserveSwfSwordColUpdate(uint32_t swordColAddr) noexcept {
         const float dz = curTip.z - prevTip.z;
         tipDelta = std::sqrt(dx * dx + dy * dy + dz * dz);
     }
+
+    OpenXRWiiRemoteSample xr{};
+    const bool hasXr = OpenXRReadWiiRemote(xr);
+    const bool leftSword = g_swfSwordHand.load(std::memory_order_relaxed) == 0;
+    // Trigger of the sword hand: optional manual guard. The grip switches hands (a tap) and arms Speed Slice cuts.
+    const bool manualGuard =
+        !speedSlice && hasXr && (xr.hold & (leftSword ? wii_remote::kButtonZ : wii_remote::kButtonB)) != 0u;
+    // Speed Slice (user 2026-12-23: "you should have to hold down grip button to be able to hit to prevent mis-hits").
+    const bool armed = !speedSlice || (hasXr && (leftSword ? xr.left_grip : xr.right_grip));
+    const float instPower =
+        (!manualGuard && tipDelta >= 0.16f && tipDelta < 30.0f) ? (tipDelta * 40.0f) : 0.0f;
+    swingPower = manualGuard ? 0.0f : std::min(30.0f, std::max(swingPower * 0.88f, instPower));
+    // Speed Slice has no blocking: a deliberate slice through the object can be slower than a duel
+    // strike (0.10 u/frame at the tip is 0.6 m/s), and a slow moment must never switch P1 to guard.
+    bool isAttacking = armed && !manualGuard && (speedSlice ? (tipDelta >= 0.10f || swingPower >= 4.0f)
+                                                         : (tipDelta >= 0.20f || swingPower >= 7.5f));
+
+    // Buttonless guard state (steady sword or the trigger held): published as kExtraBtnGuard so
+    // the remote instance guards/attacks this fighter from the same bit, never from its own XR.
+    bool guardActive = !speedSlice && !isAttacking;
+    if (net2p) {
+        float wArr[12];
+        for (uint32_t i = 0; i < 12u; ++i) {
+            wArr[i] = wSword[i];
+        }
+        const float stageArr[2] = {pubStageX, pubStageZ};
+        uint8_t sportFlags = static_cast<uint8_t>(mkw::netplay::kSportFlagHasMtx |
+                                                  mkw::netplay::kSportFlagHasSwing);
+        if (hasPubStage) {
+            sportFlags = static_cast<uint8_t>(sportFlags | mkw::netplay::kSportFlagHasStageXz);
+        }
+        mkw::netplay::PublishLocalVrSportState(sportFlags, wArr, stageArr, swingPower, nullptr, yaw, upm,
+                                               mkw::netplay::kExtraBtnGuard,
+                                               guardActive ? mkw::netplay::kExtraBtnGuard : 0u);
+        // Take the echoed (delayed, identical on both instances) local sword back over our own
+        // sample, so both boxes execute identical collision math for this fighter.
+        mkw::netplay::NetPlayerInput localNet{};
+        if (mkw::netplay::ReadSlotInput(localIdx, localNet) &&
+            (localNet.vr_sport_flags & mkw::netplay::kSportFlagHasMtx) != 0) {
+            Mtx34 netMtx{};
+            for (uint32_t i = 0; i < 12u; ++i) {
+                netMtx[i] = localNet.world_mtx[i];
+            }
+            if (detail::IsFiniteMtx34(netMtx) && detail::IsFiniteFloat(&localNet.swing_power)) {
+                wSword = netMtx;
+                swingPower = std::max(0.0f, localNet.swing_power);
+                guardActive = (localNet.extra_buttons & mkw::netplay::kExtraBtnGuard) != 0;
+                curTip = {wSword[3] + wSword[2] * 8.87f, wSword[7] + wSword[6] * 8.87f,
+                          wSword[11] + wSword[10] * 8.87f};
+                tipDelta = 0.0f;
+                if (hasPrevTip) {
+                    const float dx = curTip.x - prevTip.x;
+                    const float dy = curTip.y - prevTip.y;
+                    const float dz = curTip.z - prevTip.z;
+                    tipDelta = std::sqrt(dx * dx + dy * dy + dz * dz);
+                }
+                if (guardActive) {
+                    isAttacking = false;
+                } else if (!speedSlice) {
+                    isAttacking = tipDelta >= 0.20f || swingPower >= 7.5f;
+                } else {
+                    isAttacking = armed && (tipDelta >= 0.10f || swingPower >= 4.0f);
+                }
+            }
+        }
+    }
+
+    // Write 1:1 hilt pos (+12..20) and column-major MTX33 (+24..56) consumed by 0x80602768.
+    Memory::WriteFloat32(swordColAddr + 12u, wSword[3]);
+    Memory::WriteFloat32(swordColAddr + 16u, wSword[7]);
+    Memory::WriteFloat32(swordColAddr + 20u, wSword[11]);
+    Memory::WriteFloat32(swordColAddr + 24u, wSword[0]);
+    Memory::WriteFloat32(swordColAddr + 28u, wSword[4]);
+    Memory::WriteFloat32(swordColAddr + 32u, wSword[8]);
+    Memory::WriteFloat32(swordColAddr + 36u, wSword[1]);
+    Memory::WriteFloat32(swordColAddr + 40u, wSword[5]);
+    Memory::WriteFloat32(swordColAddr + 44u, wSword[9]);
+    Memory::WriteFloat32(swordColAddr + 48u, wSword[2]);
+    Memory::WriteFloat32(swordColAddr + 52u, wSword[6]);
+    Memory::WriteFloat32(swordColAddr + 56u, wSword[10]);
 
     if (Memory::Contains(swordColAddr + 236u, 8u)) {
         const uint32_t hitState = Memory::Read32(swordColAddr + 236u);
@@ -1034,22 +1539,6 @@ void WsrVRObserveSwfSwordColUpdate(uint32_t swordColAddr) noexcept {
             hitCooldown = 0;
         }
     }
-
-    OpenXRWiiRemoteSample xr{};
-    const bool hasXr = OpenXRReadWiiRemote(xr);
-    const bool leftSword = g_swfSwordHand.load(std::memory_order_relaxed) == 0;
-    // Trigger of the sword hand: optional manual guard. The grip switches hands (a tap) and arms Speed Slice cuts.
-    const bool manualGuard =
-        !speedSlice && hasXr && (xr.hold & (leftSword ? wii_remote::kButtonZ : wii_remote::kButtonB)) != 0u;
-    // Speed Slice (user 2026-12-23: "you should have to hold down grip button to be able to hit to prevent mis-hits").
-    const bool armed = !speedSlice || (hasXr && (leftSword ? xr.left_grip : xr.right_grip));
-    const float instPower =
-        (!manualGuard && tipDelta >= 0.16f && tipDelta < 30.0f) ? (tipDelta * 40.0f) : 0.0f;
-    swingPower = manualGuard ? 0.0f : std::min(30.0f, std::max(swingPower * 0.88f, instPower));
-    // Speed Slice has no blocking: a deliberate slice through the object can be slower than a duel
-    // strike (0.10 u/frame at the tip is 0.6 m/s), and a slow moment must never switch P1 to guard.
-    const bool isAttacking = armed && !manualGuard && (speedSlice ? (tipDelta >= 0.10f || swingPower >= 4.0f)
-                                                         : (tipDelta >= 0.20f || swingPower >= 7.5f));
 
     if (isAttacking) {
         if (inputAddr != 0u && Memory::Contains(inputAddr + 12u, 52u)) {
@@ -1090,6 +1579,9 @@ void WsrVRObserveSwfSwordColUpdate(uint32_t swordColAddr) noexcept {
     rig.vrSwingPower = swingPower;
     rig.prevVrSwordTip = curTip;
     rig.hasPrevVrSwordTip = true;
+    rig.p1VrSwordMtx = wSword;
+    rig.hasP1VrSword = true;
+    rig.p1NetSportExtraButtons = guardActive ? mkw::netplay::kExtraBtnGuard : 0u;
     if (!rig.loggedSwordColOverride) {
         rig.loggedSwordColOverride = true;
         std::fprintf(stderr, "[wsr-vr] swordplay 1:1 sword HITBOX active! swordCol=0x%08X swordMotion=0x%08X\n",
@@ -1107,12 +1599,18 @@ void WsrVRObserveModelSetMtx(uint32_t modelWrapperAddr, uint32_t mtxAddr) noexce
     float yaw = 0.0f;
     float upm = 10.0f;
     bool shouldOverride = false;
+    // Netplay 2P: the remote player's sword model gets its replicated 6DoF matrix instead.
+    bool oppShouldOverride = false;
+    Mtx34 oppVrSwordMtx{};
 
     {
         std::lock_guard<std::mutex> lock(g_policy_mutex);
         auto& rig = g_policy.swordplay_rig;
         if (rig.p1ModelAddr != 0u && Memory::Contains(rig.p1ModelAddr + 64u, 4u)) {
             rig.p1ActiveSwordAddr = Memory::Read32(rig.p1ModelAddr + 64u);
+        }
+        if (rig.oppModelAddr != 0u && Memory::Contains(rig.oppModelAddr + 64u, 4u)) {
+            rig.oppActiveSwordAddr = Memory::Read32(rig.oppModelAddr + 64u);
         }
         const bool isP1Sword =
             (rig.p1ActiveSwordAddr != 0u && modelWrapperAddr == rig.p1ActiveSwordAddr) ||
@@ -1126,6 +1624,36 @@ void WsrVRObserveModelSetMtx(uint32_t modelWrapperAddr, uint32_t mtxAddr) noexce
             upm = rig.lastUnitsPerMeter;
             shouldOverride = true;
         }
+        const bool isOppSword =
+            (rig.oppActiveSwordAddr != 0u && modelWrapperAddr == rig.oppActiveSwordAddr) ||
+            (rig.oppSword0Addr != 0u && modelWrapperAddr == rig.oppSword0Addr) ||
+            (rig.oppSword1Addr != 0u && modelWrapperAddr == rig.oppSword1Addr);
+        if (!isP1Sword && isOppSword && SwfNet2pActive() && rig.hasOppVrSword &&
+            detail::IsFiniteMtx34(rig.oppVrSwordMtx)) {
+            oppVrSwordMtx = rig.oppVrSwordMtx;
+            oppShouldOverride = true;
+        }
+    }
+    if (oppShouldOverride) {
+        Mtx34 wOpp = oppVrSwordMtx;
+        Mtx34 oppOrigMtx{};
+        for (uint32_t i = 0; i < 12u; ++i) {
+            oppOrigMtx[i] = Memory::ReadFloat32(mtxAddr + i * 4u);
+        }
+        const float oppScale =
+            std::sqrt(oppOrigMtx[0] * oppOrigMtx[0] + oppOrigMtx[4] * oppOrigMtx[4] + oppOrigMtx[8] * oppOrigMtx[8]);
+        if (detail::IsFiniteFloat(&oppScale) && oppScale >= 0.1f && oppScale <= 20.0f &&
+            std::fabs(oppScale - 1.0f) > 0.05f) {
+            for (int row = 0; row < 3; ++row) {
+                wOpp[row * 4 + 0] *= oppScale;
+                wOpp[row * 4 + 1] *= oppScale;
+                wOpp[row * 4 + 2] *= oppScale;
+            }
+        }
+        for (uint32_t i = 0; i < 12u; ++i) {
+            Memory::WriteFloat32(mtxAddr + i * 4u, wOpp[i]);
+        }
+        return;
     }
     if (!shouldOverride) {
         return;

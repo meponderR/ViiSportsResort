@@ -640,6 +640,8 @@ struct GxPresentRecord {
     bool reportPaced = false;
     bool paced = false;
     uint32_t localPlayerCount = 1;
+    uint32_t localPlayerIndex = 0;
+    uint32_t splitAxis = 0;
     std::array<float, 16> excludedSubviews{};
     uint32_t excludedSubviewCount = 0;
     float fade = 0.0f;
@@ -658,6 +660,8 @@ void GxPresent_gx(GxPresentRecord record) {
         aurora_set_stereo_scene_anchor(record.anchorValid ? record.anchor.data() : nullptr);
     }
     aurora_set_stereo_local_player_count(record.localPlayerCount);
+    aurora_set_stereo_local_player_index(record.localPlayerIndex);
+    aurora_set_stereo_split_axis(record.splitAxis);
     aurora_set_stereo_excluded_subviews(record.excludedSubviews.data(), record.excludedSubviewCount);
     aurora_set_stereo_fade(record.fade);
     aurora_set_stereo_scene_view(record.viewValid ? record.view.data() : nullptr);
@@ -756,6 +760,8 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     record.localPlayerCount =
         vrPolicy.presentation == mkw::vr::VRPresentationMode::ImmersiveRace
             ? vrPolicy.scene.local_player_count : 1;
+    record.localPlayerIndex = static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex());
+    record.splitAxis = mkw::vr::WsrVRGetSplitAxis();
     record.contentTag = vrPolicy.content_tag;
     record.excludedSubviewCount = mkw::vr::WsrVRGetStereoExcludedSubviews(record.excludedSubviews.data());
     // The overlay drew into the game thread's ImGui frame; close it and hand a

@@ -30,6 +30,7 @@
 #include "hle_stubs.h"
 #include "guest_interrupt_context.h"
 #include "memory.h"
+#include "netplay/wsr_netplay.h"
 #include "runtime_config.h"
 
 #include <algorithm>
@@ -521,6 +522,7 @@ void WsrVRObserveSceneCreate(int32_t id) noexcept {
     if (prev != id) {
         g_policy.swordplay_rig = {};
         g_policy.sp_start_stagepos = 0;
+        g_policy.arc_turn_avatars.fill(0);
         g_golf = {};
         g_bowl = {};
         g_bowlFirstPerson.store(false, std::memory_order_relaxed);
@@ -1476,7 +1478,7 @@ void WsrVRObservePosMtx(const float* m12) noexcept {
     g_glfMvTaken = true;
 }
 
-void WsrVRObserveProjection(bool perspective, float vpWidth, float vpHeight) noexcept {
+void WsrVRObserveProjection(bool perspective, float vpLeft, float vpTop, float vpWidth, float vpHeight) noexcept {
     if (!perspective) {
         return;
     }
@@ -1497,6 +1499,39 @@ void WsrVRObserveProjection(bool perspective, float vpWidth, float vpHeight) noe
         }
         const bool inProgress = SwordplayRoundInProgressLocked();
         if (vpWidth >= 200.0f && vpHeight >= 200.0f && (vpWidth < 560.0f || vpHeight < 400.0f)) {
+            // Netplay split-screen (Phase 4): capture each pane's active G3D camera so the
+            // local player's pane can drive the VR eyes instead of flattening to FrontEnd.
+            if (mkw::netplay::IsNetplayEnabled() && mkw::netplay::PlayerCount() >= 2) {
+                uint32_t paneIdx = 0;
+                bool isPane = false;
+                if (vpWidth < 400.0f && vpHeight >= 350.0f) {
+                    // Vertical left/right split.
+                    g_policy.split_axis = 1;
+                    paneIdx = (vpLeft >= 200.0f) ? 1u : 0u;
+                    isPane = true;
+                } else if (vpHeight < 300.0f && vpWidth >= 400.0f) {
+                    // Horizontal top/bottom split.
+                    g_policy.split_axis = 0;
+                    paneIdx = (vpTop >= 180.0f) ? 1u : 0u;
+                    isPane = true;
+                }
+                if (isPane) {
+                    Mtx34 paneView{};
+                    uint32_t paneAddr = 0;
+                    if (TryReadActiveG3dCameraView(paneView, paneAddr)) {
+                        g_policy.pane_view[paneIdx] = paneView;
+                        g_policy.pane_addr[paneIdx] = paneAddr;
+                        g_policy.pane_captured[paneIdx] = true;
+                        if (paneIdx == static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex())) {
+                            g_policy.last_scene_view = paneView;
+                            g_policy.last_cam_addr = paneAddr;
+                            g_policy.last_scene_view_valid = true;
+                            g_policy.captured_cam_this_frame = true;
+                            g_policy.saw_main_perspective = true;
+                        }
+                    }
+                }
+            }
             if (inProgress) {
                 g_policy.saw_main_perspective = true;
             } else {
@@ -1657,6 +1692,11 @@ void WsrVRObserveProjection(bool perspective, float vpWidth, float vpHeight) noe
     }
 }
 
+uint32_t WsrVRGetSplitAxis() noexcept {
+    std::lock_guard<std::mutex> lock(g_policy_mutex);
+    return g_policy.split_axis;
+}
+
 void MkwVRFirstPersonCommit() noexcept {
     const int32_t commitScene = g_wsrSceneId.load(std::memory_order_acquire);
     if (commitScene == 14) {
@@ -1717,8 +1757,15 @@ void MkwVRFirstPersonCommit() noexcept {
     // Cycling's stage map (user: "the cycling map view is glitchy asf"): a full-screen picture with its own camera, which
     // from the saddle left a huge slab of island on the road. It goes to the flat screen while the game shows it.
     const bool bikeMap = sceneId == kSceneBike && VehBikeMapOpen();
+    // Netplay split-screen (Phase 4): the local player's own pane was captured this frame, so
+    // a split pass must not flatten the frame (no swordplay_rig wipe, no drop to FrontEnd).
+    const bool netplay2P = mkw::netplay::IsNetplayEnabled() && mkw::netplay::PlayerCount() >= 2;
+    const uint32_t localPlayerIdx = static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex());
+    // Basketball's vs card / the cycling stage map still flatten, pane or not.
+    const bool localPaneCaptured = netplay2P && !bskVsCard && !bikeMap && localPlayerIdx < 2u &&
+                                   g_policy.pane_captured[localPlayerIdx];
     const bool forceFlatSplit =
-        bskVsCard || bikeMap || (sceneId != 2 && sceneId != 3 && sceneId != 6 && sceneId != 14 && sceneId != 15 &&
+        bskVsCard || bikeMap || (!localPaneCaptured && sceneId != 2 && sceneId != 3 && sceneId != 6 && sceneId != 14 && sceneId != 15 &&
                       g_policy.saw_split_perspective && (sceneId == 4 || !g_policy.saw_main_perspective));
     if (sceneId == 4) {
         const int frameClass = forceFlatSplit ? 2 : (g_policy.saw_main_perspective ? 1 : 0);
@@ -2011,6 +2058,8 @@ void MkwVRFirstPersonCommit() noexcept {
     }
     g_policy.saw_split_perspective = false;
     g_policy.captured_cam_this_frame = false;
+    g_policy.pane_captured[0] = false;
+    g_policy.pane_captured[1] = false;
     if (forceFlatSplit) {
         g_policy.saw_main_perspective = false;
         g_policy.perspective_hold_frames = 0u;
@@ -2060,10 +2109,11 @@ void MkwVRFirstPersonCommit() noexcept {
     // Title / Game Select (2/3), Golf (14), and Frisbee Golf (15) stay in ImmersiveRace across
     // course loads and transitions (2D loading/banners/menus render on the stereo HUD quad), while
     // exiting to Strap/SaveDataLoad (0/1) still returns to VirtualScreen.
-    if (g_policy.perspective_hold_frames > 0u || sceneId == 2 || sceneId == 3 || sceneId == 6 || sceneId == 14 || sceneId == 15) {
+    if (g_policy.perspective_hold_frames > 0u || sceneId == 2 || sceneId == 3 || sceneId == 6 || sceneId == 14 || sceneId == 15 ||
+        localPaneCaptured) {
         MkwVRSceneObservation scene{};
         scene.mode = VRSceneMode::Race;
-        scene.local_player_count = 1u;
+        scene.local_player_count = localPaneCaptured ? static_cast<uint32_t>(mkw::netplay::PlayerCount()) : 1u;
         scene.guest_frame_index = frame;
         scene.local_human = true;
 
@@ -2537,6 +2587,61 @@ float WsrVRTeleportFade(const float* anchorFromScene, float unitsPerMeter) noexc
     return std::max(fader, 1.0f - x * x * (3.0f - 2.0f * x));
 }
 
+namespace {
+
+// Netplay turn-based spectating (Phase 3). Caller holds g_policy_mutex.
+// Golf (14) / Frisbee Golf (15): current player (*(*(0x806F5B08) + 1636)) of the player
+// count at +1644. Archery (6): the archer whose turn it is (*(*(0x806F6210) + 0x54));
+// distinct avatars are indexed in first-seen order (0 for the first, then 1..3 once a
+// second distinct avatar has been seen), in g_policy.arc_turn_avatars (cleared on scene
+// change). Any other scene (incl. Bowling 9): -1, no spectating.
+int32_t ActiveTurnPlayerIndexLocked(int32_t sceneId) noexcept {
+    if (sceneId == 14 || sceneId == 15) {
+        if (!Memory::Contains(0x806F5B08u, 4u)) {
+            return -1;
+        }
+        const uint32_t mgr = Memory::Read32(0x806F5B08u);
+        if (mgr == 0u || !Memory::Contains(mgr, 1648u)) {
+            return -1;
+        }
+        const uint32_t cur = Memory::Read32(mgr + 1636u);
+        const uint32_t cnt = Memory::Read32(mgr + 1644u);
+        if (cnt >= 2u && cur < cnt) {
+            return static_cast<int32_t>(cur);
+        }
+        return -1;
+    }
+    if (sceneId == 6) {
+        if (!Memory::Contains(0x806F6210u, 4u)) {
+            return -1;
+        }
+        const uint32_t mgr = Memory::Read32(0x806F6210u);
+        if (mgr == 0u || !Memory::Contains(mgr, 0x58u)) {
+            return -1;
+        }
+        const uint32_t avatar = Memory::Read32(mgr + 0x54u);
+        if (avatar == 0u) {
+            return -1;
+        }
+        auto& seen = g_policy.arc_turn_avatars;
+        for (uint32_t i = 0; i < seen.size(); ++i) {
+            if (seen[i] == avatar) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        for (uint32_t i = 0; i < seen.size(); ++i) {
+            if (seen[i] == 0u) {
+                seen[i] = avatar;
+                return static_cast<int32_t>(i);
+            }
+        }
+        return -1;
+    }
+    return -1;
+}
+
+}  // namespace
+
 FirstPersonAnchor MkwVRFirstPersonGetAnchor() noexcept {
     std::lock_guard<std::mutex> lock(g_policy_mutex);
     if (SelectPresentation(g_policy) != VRPresentationMode::ImmersiveRace ||
@@ -2546,6 +2651,17 @@ FirstPersonAnchor MkwVRFirstPersonGetAnchor() noexcept {
 
     const int32_t sceneId = g_wsrSceneId.load(std::memory_order_acquire);
     float unitsPerMeter = g_policy.config.world_units_per_meter;
+
+    // Turn-based 2P sports (Phase 3): while it is the other player's turn, return an
+    // invalid anchor so this player cleanly spectates on the VirtualScreen.
+    if (mkw::netplay::IsNetplayEnabled() && mkw::netplay::PlayerCount() >= 2) {
+        const int32_t active = ActiveTurnPlayerIndexLocked(sceneId);
+        if (active >= 0 && active != static_cast<int32_t>(mkw::netplay::LocalPlayerIndex())) {
+            FirstPersonAnchor anchor{};
+            anchor.valid = false;
+            return anchor;
+        }
+    }
 
     // Mii-anchored Swordplay VR rig: places headset eyes directly at Player 1 Mii's head,
     // cancels random game camera orbit/sway, hides P1's body, and applies Left/Right Stick smooth locomotion.

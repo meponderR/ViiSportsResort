@@ -8,7 +8,9 @@ namespace mkw::vr {
 // Tracks whether the current guest frame renders main 3D perspective geometry and
 // snapshots nw4r::g3d::G3DState::GetCameraMtxPtr (0x801826D0 -> 0x807C51F4) for
 // stereo rendering and VR frame interpolation.
-void WsrVRObserveProjection(bool perspective, float vpWidth, float vpHeight) noexcept;
+void WsrVRObserveProjection(bool perspective, float vpLeft, float vpTop, float vpWidth, float vpHeight) noexcept;
+// Netplay split-screen axis last observed: 0 = horizontal (top/bottom panes), 1 = vertical (left/right panes).
+uint32_t WsrVRGetSplitAxis() noexcept;
 // TEMP glf-mv (Golf aim jump): every GXLoadPosMtxImm (row-major 3x4, host order); takes the first one after
 // the frame's main perspective projection while armed.
 void WsrVRObservePosMtx(const float* m12) noexcept;

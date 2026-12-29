@@ -12,6 +12,8 @@
 #include "wsr_vr_policy_internal.h"
 #include "wsr_vr_table_tennis.h"
 
+#include "netplay/wsr_netplay.h"
+
 #include <aurora/aurora.h>
 #include <aurora/gfx.h>
 
@@ -336,6 +338,12 @@ void PngWriteVec3(uint32_t a, const detail::Vec3& v) noexcept {
     Memory::WriteFloat32(a + 8u, v.z);
 }
 
+// Netplay 2P simultaneous sport rigs: every 2P branch below is gated on this, so offline 1P
+// (netplay off, or fewer than two players) keeps its exact previous behaviour.
+inline bool PngNet2pActive() noexcept {
+    return mkw::netplay::IsNetplayEnabled() && mkw::netplay::PlayerCount() >= 2u;
+}
+
 // The player's frame of 0x8045EAA8: x and z negated when player+0x28 != 0 (its own inverse).
 detail::Vec3 PngMirror(bool mirror, detail::Vec3 v) noexcept {
     if (mirror) {
@@ -424,6 +432,12 @@ void PngObservePosture(uint32_t scnMdlAddr, uint32_t resMdl, uint32_t parentMtxA
     bool hide = false;
     bool unhide = false;
     bool writePaddle = false;
+    // Netplay 2P: the remote player's racket gets its replicated paddle pose drawn (its Mii and
+    // hands stay visible; only the local avatar/hands are hidden).
+    bool writeOppPaddle = false;
+    Mtx34 oppWorld{};
+    Mtx34 oppCal{};
+    bool oppCalLocked = false;
     detail::Vec3 eyePos{};
     float yaw = 0.0f, upm = 7.5f;
     const auto now = std::chrono::steady_clock::now();
@@ -473,7 +487,14 @@ void PngObservePosture(uint32_t scnMdlAddr, uint32_t resMdl, uint32_t parentMtxA
             }
         } else {
             if (!atPlayerEnd) {
-                return;  // the opponent's racket
+                if (PngNet2pActive() && pr.hasOppPaddleWorld) {
+                    writeOppPaddle = true;
+                    oppWorld = pr.oppPaddleWorld;
+                    oppCal = pr.calRel;
+                    oppCalLocked = pr.calLocked;
+                } else {
+                    return;  // the opponent's racket (CPU in 1P: untouched)
+                }
             }
         }
         const bool firstPerson = g_policy.camera_mode == CameraMode::FirstPerson &&
@@ -501,7 +522,7 @@ void PngObservePosture(uint32_t scnMdlAddr, uint32_t resMdl, uint32_t parentMtxA
                 }
             }
         }
-        if (isRacket) {
+        if (isRacket && !writeOppPaddle) {
             writePaddle = firstPerson;
             eyePos = pr.lastEyePos;
             yaw = pr.yaw;
@@ -530,6 +551,38 @@ void PngObservePosture(uint32_t scnMdlAddr, uint32_t resMdl, uint32_t parentMtxA
         }
     }
     if (isRacket) {
+        if (writeOppPaddle) {
+            // Remote racket model = replicated controller world x the calibrated model offset
+            // (the same calRel the local racket uses; the controller pose itself before calibration).
+            const Mtx34 world = oppCalLocked ? MulMtx34(oppWorld, oppCal) : oppWorld;
+            if (!detail::IsFiniteMtx34(world)) {
+                return;
+            }
+            Mtx34 local = world;
+            bool hasParent = false;
+            if (parentMtxAddr != 0u && Memory::Contains(parentMtxAddr, 48u)) {
+                Mtx34 parent{};
+                for (uint32_t i = 0; i < 12u; ++i) {
+                    parent[i] = Memory::ReadFloat32(parentMtxAddr + i * 4u);
+                }
+                Mtx34 inv{};
+                if (InvertAffineMtx34(parent, inv)) {
+                    local = MulMtx34(inv, world);
+                    hasParent = true;
+                }
+            }
+            for (uint32_t i = 0; i < 12u; ++i) {
+                Memory::WriteFloat32(scnMdlAddr + 0x0Cu + i * 4u, local[i]);
+                Memory::WriteFloat32(scnMdlAddr + 0x3Cu + i * 4u, world[i]);
+            }
+            std::lock_guard<std::mutex> lock(g_policy_mutex);
+            if (g_png.paddleLogs < 6u) {
+                ++g_png.paddleLogs;
+                std::fprintf(stderr, "[wsr-vr] png opp paddle 1:1 mdl=0x%08X parent=0x%08X(%s) pos=(%.2f,%.2f,%.2f)\n",
+                             scnMdlAddr, parentMtxAddr, hasParent ? "used" : "none", world[3], world[7], world[11]);
+            }
+            return;
+        }
         if (!writePaddle) {
             return;
         }
@@ -610,12 +663,35 @@ void WsrVRPngRacketPoseUpdated(uint32_t ctl) noexcept {
     bool resetPrev = false;
     bool logIt = false;
     uint64_t frame = 0u;
+    // Netplay 2P canonical slot: the mirrored player (player +0x28) is slot 1, the other slot 0.
+    // The local slot's controller is the tracked paddle; the other slot's is the remote human's.
+    const bool net2p = PngNet2pActive();
+    const uint32_t localIdx = net2p ? static_cast<uint32_t>(mkw::netplay::LocalPlayerIndex()) : 0u;
+    const uint32_t slot = mirror ? 1u : 0u;
+    bool isOppCtl = false;
+    float hitFaceArr[3] = {0.0f, 0.0f, 0.0f};
+    float pubHitSpeed = 0.0f;
+    bool pubHitFresh = false;
     {
         std::lock_guard<std::mutex> lock(g_policy_mutex);
         auto& pr = g_png;
         if (pr.side == 0) {
             return;
         }
+        if (net2p && slot != localIdx) {
+            // Remote human's controller: latch it and replicate its pose below (outside the lock).
+            // It never feeds the local calibration sample.
+            if (pr.oppRacketCtl == 0u) {
+                pr.oppRacketCtl = ctl;
+                std::fprintf(stderr, "[wsr-vr] png net opp racket ctl=0x%08X player=0x%08X mirror=%d pos=(%.2f,%.2f,%.2f)\n",
+                             ctl, player, mirror ? 1 : 0, gp.x, gp.y, gp.z);
+            }
+            if (pr.oppRacketCtl != ctl) {
+                return;
+            }
+            isOppCtl = true;
+            frame = g_policy.guest_frame_counter;
+        } else {
         if (ctl == pr.racketCtl) {
             PngGuideCheckTick();  // once per guest frame: where a guided shot really bounces
         }
@@ -663,6 +739,73 @@ void WsrVRPngRacketPoseUpdated(uint32_t ctl) noexcept {
         if (logIt) {
             ++pr.ctlLogs;
         }
+        if (net2p) {
+            pubHitFresh = pr.hitFaceFrame != 0u && frame - pr.hitFaceFrame <= 1u;
+            hitFaceArr[0] = pr.hitFaceN.x;
+            hitFaceArr[1] = pr.hitFaceN.y;
+            hitFaceArr[2] = pr.hitFaceN.z;
+            pubHitSpeed = pr.hitSpeedMps;
+        }
+        }
+    }
+    if (isOppCtl) {
+        // Netplay 2P remote paddle: write the remote player's published world pose into its
+        // controller (mirrored back into that player's frame), exactly as the local paddle below
+        // writes the tracked one, current and previous poses included.
+        mkw::netplay::NetPlayerInput remoteNet{};
+        if (!mkw::netplay::ReadSlotInput(slot, remoteNet) ||
+            (remoteNet.vr_sport_flags & mkw::netplay::kSportFlagHasMtx) == 0) {
+            return;
+        }
+        Mtx34 remoteWorld{};
+        for (uint32_t i = 0; i < 12u; ++i) {
+            remoteWorld[i] = remoteNet.world_mtx[i];
+        }
+        if (!detail::IsFiniteMtx34(remoteWorld)) {
+            return;
+        }
+        bool oppResetPrev = false;
+        {
+            std::lock_guard<std::mutex> lock(g_policy_mutex);
+            auto& pr = g_png;
+            if (ctl != pr.oppRacketCtl) {
+                return;
+            }
+            oppResetPrev = pr.oppOverrideFrame == 0u || frame - pr.oppOverrideFrame > 2u;
+            pr.oppOverrideFrame = frame;
+            pr.oppPaddleWorld = remoteWorld;
+            pr.hasOppPaddleWorld = true;
+            if ((remoteNet.vr_sport_flags & mkw::netplay::kSportFlagHasHitFace) != 0 &&
+                detail::IsFiniteFloat(&remoteNet.hit_face_n[0]) &&
+                detail::IsFiniteFloat(&remoteNet.hit_face_n[1]) &&
+                detail::IsFiniteFloat(&remoteNet.hit_face_n[2]) &&
+                detail::IsFiniteFloat(&remoteNet.swing_power)) {
+                pr.oppHitFaceN = {remoteNet.hit_face_n[0], remoteNet.hit_face_n[1], remoteNet.hit_face_n[2]};
+                pr.oppHitFaceFrame = frame;
+                pr.oppHitFaceSwing = remoteNet.swing_power >= kPngSwingSpeedMps;
+                pr.oppHitSpeedMps = std::max(0.0f, remoteNet.swing_power);
+            }
+        }
+        const detail::Vec3 rcp = PngMirror(mirror, {remoteWorld[3], remoteWorld[7], remoteWorld[11]});
+        const detail::Vec3 rcx = PngMirror(mirror, {remoteWorld[0], remoteWorld[4], remoteWorld[8]});
+        const detail::Vec3 rcy = PngMirror(mirror, {remoteWorld[1], remoteWorld[5], remoteWorld[9]});
+        const detail::Vec3 rcz = PngMirror(mirror, {remoteWorld[2], remoteWorld[6], remoteWorld[10]});
+        for (const detail::Vec3* v : {&rcx, &rcy, &rcz, &rcp}) {
+            if (!detail::IsFiniteFloat(&v->x) || !detail::IsFiniteFloat(&v->y) || !detail::IsFiniteFloat(&v->z)) {
+                return;
+            }
+        }
+        PngWriteVec3(ctl + 0xFCu, rcp);
+        PngWriteVec3(ctl + 0x108u, rcx);
+        PngWriteVec3(ctl + 0x114u, rcy);
+        PngWriteVec3(ctl + 0x120u, rcz);
+        if (oppResetPrev) {
+            PngWriteVec3(ctl + 0x138u, rcp);
+            PngWriteVec3(ctl + 0x144u, rcx);
+            PngWriteVec3(ctl + 0x150u, rcy);
+            PngWriteVec3(ctl + 0x15Cu, rcz);
+        }
+        return;
     }
     const DrivingSnapshot driving = OpenXRReadDriving();
     Mtx34 paddle{};
@@ -674,7 +817,7 @@ void WsrVRPngRacketPoseUpdated(uint32_t ctl) noexcept {
     // face (controller x rel, game size) centred on the drawn blade centre.
     const Mtx34 ro = PngUnitRotation(paddle);
     const Mtx34 rr = PngUnitRotation(rel);
-    Mtx34 rc{};
+    Mtx34 rc{};  // mutable: the netplay echo below can replace the sampled pose
     for (int i = 0; i < 3; ++i) {
         for (int j = 0; j < 3; ++j) {
             rc[i * 4 + j] = ro[i * 4 + 0] * rr[j * 4 + 0] + ro[i * 4 + 1] * rr[j * 4 + 1] + ro[i * 4 + 2] * rr[j * 4 + 2];
@@ -683,9 +826,35 @@ void WsrVRPngRacketPoseUpdated(uint32_t ctl) noexcept {
     const float bz = kPngPaddleBladeModelZ;
     const detail::Vec3 blade{paddle[2] * bz + paddle[3], paddle[6] * bz + paddle[7], paddle[10] * bz + paddle[11]};
     const detail::Vec3 relBlade{rel[2] * bz + rel[3], rel[6] * bz + rel[7], rel[10] * bz + rel[11]};
-    const detail::Vec3 pc{blade.x - (rc[0] * relBlade.x + rc[1] * relBlade.y + rc[2] * relBlade.z),
-                          blade.y - (rc[4] * relBlade.x + rc[5] * relBlade.y + rc[6] * relBlade.z),
-                          blade.z - (rc[8] * relBlade.x + rc[9] * relBlade.y + rc[10] * relBlade.z)};
+    detail::Vec3 pc{blade.x - (rc[0] * relBlade.x + rc[1] * relBlade.y + rc[2] * relBlade.z),
+                    blade.y - (rc[4] * relBlade.x + rc[5] * relBlade.y + rc[6] * relBlade.z),
+                    blade.z - (rc[8] * relBlade.x + rc[9] * relBlade.y + rc[10] * relBlade.z)};
+    if (net2p) {
+        // Publish the paddle's world pose (row-major affine, the game's controller pose layout)
+        // plus a fresh contact's face/speed, then take the echoed (delayed, identical on both
+        // instances) pose back over our sample, as in Swordplay.
+        const float wArr[12] = {rc[0], rc[1], rc[2], pc.x, rc[4], rc[5], rc[6], pc.y, rc[8], rc[9], rc[10], pc.z};
+        uint8_t sportFlags = mkw::netplay::kSportFlagHasMtx;
+        if (pubHitFresh) {
+            sportFlags = static_cast<uint8_t>(sportFlags | mkw::netplay::kSportFlagHasHitFace |
+                                              mkw::netplay::kSportFlagHasSwing);
+        }
+        mkw::netplay::PublishLocalVrSportState(sportFlags, wArr, nullptr, pubHitFresh ? pubHitSpeed : 0.0f,
+                                               hitFaceArr, yaw, upm);
+        mkw::netplay::NetPlayerInput localNet{};
+        if (mkw::netplay::ReadSlotInput(localIdx, localNet) &&
+            (localNet.vr_sport_flags & mkw::netplay::kSportFlagHasMtx) != 0) {
+            Mtx34 netWorld{};
+            for (uint32_t i = 0; i < 12u; ++i) {
+                netWorld[i] = localNet.world_mtx[i];
+            }
+            if (detail::IsFiniteMtx34(netWorld)) {
+                pc = {netWorld[3], netWorld[7], netWorld[11]};
+                rc = {netWorld[0], netWorld[1], netWorld[2], 0.0f, netWorld[4], netWorld[5], netWorld[6], 0.0f,
+                      netWorld[8], netWorld[9], netWorld[10], 0.0f};
+            }
+        }
+    }
     const detail::Vec3 cx = PngMirror(mirror, {rc[0], rc[4], rc[8]});
     const detail::Vec3 cy = PngMirror(mirror, {rc[1], rc[5], rc[9]});
     const detail::Vec3 cz = PngMirror(mirror, {rc[2], rc[6], rc[10]});
@@ -763,11 +932,17 @@ int WsrVRPngRacketBallTest(uint32_t ctl, uint32_t prevBall, uint32_t curBall, ui
     float upm = 7.5f;
     detail::Vec3 faceN{1.0f, 0.0f, 0.0f};
     uint64_t frame = 0u;
+    bool isOppCtl = false;
     {
         std::lock_guard<std::mutex> lock(g_policy_mutex);
         const auto& pr = g_png;
-        if (ctl == 0u || ctl != pr.racketCtl || pr.ctlOverrideFrame == 0u ||
-            g_policy.guest_frame_counter - pr.ctlOverrideFrame > 1u) {
+        const uint64_t nowFrame = g_policy.guest_frame_counter;
+        const bool localFresh = ctl != 0u && ctl == pr.racketCtl && pr.ctlOverrideFrame != 0u &&
+                                nowFrame - pr.ctlOverrideFrame <= 1u;
+        // Netplay 2P: the remote human's replicated controller answers its ball test the same way.
+        const bool oppFresh = PngNet2pActive() && ctl != 0u && ctl == pr.oppRacketCtl &&
+                              pr.oppOverrideFrame != 0u && nowFrame - pr.oppOverrideFrame <= 1u;
+        if (!localFresh && !oppFresh) {
             if (ctl != 0u && ctl == pr.racketCtl && !fromPlayerUpdate && g_png.staleLogs < 20u) {
                 ++g_png.staleLogs;
                 std::fprintf(stderr, "[wsr-vr] png paddle test -> game's own (paddle not written: last f=%llu now f=%llu)\n",
@@ -776,11 +951,12 @@ int WsrVRPngRacketBallTest(uint32_t ctl, uint32_t prevBall, uint32_t curBall, ui
             }
             return -1;
         }
+        isOppCtl = oppFresh && !localFresh;
         upm = pr.upm;
         // The face normal is model X; in the controller's frame that is calRel's first column.
         const Mtx34 rr = PngUnitRotation(pr.calRel);
         faceN = {rr[0], rr[4], rr[8]};
-        frame = g_policy.guest_frame_counter;
+        frame = nowFrame;
     }
     if (fromPlayerUpdate) {
         return 0;  // the paddle's contact is taken once, in the hit test 0x80468730
@@ -873,10 +1049,17 @@ int WsrVRPngRacketBallTest(uint32_t ctl, uint32_t prevBall, uint32_t curBall, ui
                 }
                 {
                     std::lock_guard<std::mutex> lock(g_policy_mutex);
-                    g_png.hitFaceN = ns;
-                    g_png.hitFaceFrame = frame;
-                    g_png.hitFaceSwing = swing;
-                    g_png.hitSpeedMps = pSpeed;
+                    if (isOppCtl) {
+                        g_png.oppHitFaceN = ns;
+                        g_png.oppHitFaceFrame = frame;
+                        g_png.oppHitFaceSwing = swing;
+                        g_png.oppHitSpeedMps = pSpeed;
+                    } else {
+                        g_png.hitFaceN = ns;
+                        g_png.hitFaceFrame = frame;
+                        g_png.hitFaceSwing = swing;
+                        g_png.hitSpeedMps = pSpeed;
+                    }
                 }
                 PngWriteVec3(outContact, contact);
                 PngWriteVec3(outNormal, gameSwing == 1u ? PngReadVec3(ctl + 0x1CCu) : ns);
@@ -1294,9 +1477,11 @@ void WsrVRPngPlayerHit(uint32_t player, uint32_t ball, uint32_t vel, uint32_t sp
         return;
     }
     uint32_t ctl = 0u;
+    uint32_t oppCtl = 0u;
     {
         std::lock_guard<std::mutex> lock(g_policy_mutex);
         ctl = g_png.racketCtl;
+        oppCtl = g_png.oppRacketCtl;
     }
     if (ctl != 0u && Memory::Contains(ctl, 0x200u) && g_pngFirstPerson.load(std::memory_order_acquire) &&
         Memory::Contains(player, 0x90u)) {
@@ -1314,6 +1499,26 @@ void WsrVRPngPlayerHit(uint32_t player, uint32_t ball, uint32_t vel, uint32_t sp
                            g_png.hitFaceSwing;
                 face = g_png.hitFaceN;
                 paddleMps = g_png.hitSpeedMps;
+            }
+            const bool mirrorMe = Memory::Contains(player, 0x30u) && Memory::Read32(player + 0x28u) != 0u;
+            const detail::Vec3 faceW = PngMirror(mirrorMe, face);
+            guided = PngGuideShot(ball, vel, spin, Memory::Read32(player + 0x18u) == 0u, false, 0.0f, 0.0f,
+                                  haveFace ? &faceW : nullptr, paddleMps);
+        } else if (PngNet2pActive() && oppCtl != 0u && Memory::Contains(oppCtl, 0x200u) &&
+                   Memory::Read32(oppCtl + 8u) == player) {
+            // Netplay 2P remote human: bypass the cpu=true aimed-at-local-paddle branch below and
+            // guide from the remote player's own contact face/speed (mirrored by this player's
+            // +0x28 flag), exactly as the local branch guides ours; hitCtl +0x204 is cleared by
+            // the shared code after this if-chain.
+            detail::Vec3 face{};
+            bool haveFace = false;
+            float paddleMps = -1.0f;
+            {
+                std::lock_guard<std::mutex> lock(g_policy_mutex);
+                haveFace = g_png.oppHitFaceFrame != 0u &&
+                           g_policy.guest_frame_counter - g_png.oppHitFaceFrame <= 1u && g_png.oppHitFaceSwing;
+                face = g_png.oppHitFaceN;
+                paddleMps = g_png.oppHitSpeedMps;
             }
             const bool mirrorMe = Memory::Contains(player, 0x30u) && Memory::Read32(player + 0x28u) != 0u;
             const detail::Vec3 faceW = PngMirror(mirrorMe, face);

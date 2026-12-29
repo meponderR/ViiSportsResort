@@ -352,6 +352,12 @@ void aurora_set_stereo_scene_view(const float viewFromWorld[12]);
 // Producer-thread, per-frame metadata, consumed by the next end_frame call.
 // One (the default) keeps full-frame replay. Desktop rendering is unaffected.
 void aurora_set_stereo_local_player_count(uint32_t count);
+// Select which local player's subview immersive replay shows (0..3, default 0). Producer-thread,
+// per-frame metadata, consumed by the next end_frame call, like the player count above.
+void aurora_set_stereo_local_player_index(uint32_t index);
+// Split axis for 2 local players (default 0): 0 = horizontal top/bottom (MKW), 1 = vertical
+// left/right (WSR 2P). Producer-thread, per-frame metadata, consumed by the next end_frame call.
+void aurora_set_stereo_split_axis(uint32_t axis);
 // Producer-thread, per-frame metadata, consumed by the next end_frame call: up to 4 rectangles
 // (left, top, width, height as fractions of the displayed frame) whose draws are left out of the
 // immersive per-eye replay (picture-in-picture insets that would otherwise be re-projected into the

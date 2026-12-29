@@ -375,6 +375,8 @@ struct StereoReplayFrame {
 void end_frame(const wgpu::CommandEncoder& cmd);
 // Set under the renderer mutex immediately before preparing/sealing the frame.
 void set_stereo_local_player_count(uint32_t count) noexcept;
+void set_stereo_local_player_index(uint32_t index) noexcept;
+void set_stereo_split_axis(uint32_t axis) noexcept;
 // Normalized (l, t, w, h) rectangles of the displayed frame whose draws the per-eye replay skips.
 void set_stereo_excluded_subviews(const std::array<float, 16>& rects, uint32_t count) noexcept;
 // Prepares eye-specific uniform copies before unmapping the staging buffer.

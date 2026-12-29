@@ -4157,16 +4157,29 @@ extern "C" void WsrSwfShowdownEnemy_80638afc(CpuContext* ctx) {
 }
 REGISTER_NATIVE_FUNCTION_AS(0x80638AFC, WsrSwfShowdownEnemy_80638afc, "WsrSwfShowdownEnemy_80638afc");
 
+namespace mkw::vr {
+// Netplay 2P: true when `fighterAddr` is the remote human opponent (defined in wsr_vr_swordplay.cpp;
+// always false offline).
+bool WsrVRSwfIsRemoteHuman(uint32_t fighterAddr, float& outSwingPower) noexcept;
+}  // namespace mkw::vr
+
 // Sword hit test, 0x80601240(attacker's FighterSwordCol, defending fighter). User, 2026-12-23: "blocking is quite bad
 // ... we should redo how hit detection works". The game blocks only while the defender guards, against its current
 // target and with the blades about crossed (50 degrees). For the player the blades themselves decide: if the attacker's
 // blade, swept from its last pose to this one, comes within kBlockReach of the player's, the hit is blocked at any angle,
 // swinging or still, whoever attacks. Otherwise the game's own test runs. The game does the rest (recoil, sound, stun).
+// Netplay 2P: the same blade rule runs symmetrically when the defender is the remote human.
 extern "C" void WsrSwfHitTest_80601240(CpuContext* ctx) {
     constexpr float kBlockReach = 2.5f;  // u, 25 cm
     const uint32_t atk = ctx->gpr[3], def = ctx->gpr[4], r13 = ctx->gpr[13];
     float swing = 0.0f;
-    if (!mkw::vr::WsrVRSwfIsPlayer(def, swing) || !Memory::Contains(atk, 0xFCu) || !Memory::Contains(def, 0x8Cu)) {
+    const bool localHuman = mkw::vr::WsrVRSwfIsPlayer(def, swing);
+    float remoteSwing = 0.0f;
+    const bool remoteHuman = !localHuman && mkw::vr::WsrVRSwfIsRemoteHuman(def, remoteSwing);
+    if (remoteHuman) {
+        swing = remoteSwing;
+    }
+    if ((!localHuman && !remoteHuman) || !Memory::Contains(atk, 0xFCu) || !Memory::Contains(def, 0x8Cu)) {
         MKW_GUEST_FUNC(80601240)(ctx);
         return;
     }
@@ -4221,7 +4234,8 @@ extern "C" void WsrSwfHitTest_80601240(CpuContext* ctx) {
     static uint32_t s_logs = 0u;
     if (after != before && after != 0u && s_logs < 120u) {
         ++s_logs;
-        std::fprintf(stderr, "[wsr-vr] swordplay attack on the player: %s (blades %.1f u apart, own swing %.1f)\n",
+        std::fprintf(stderr, "[wsr-vr] swordplay %s: %s (blades %.1f u apart, own swing %.1f)\n",
+                     remoteHuman ? "attack on the remote player" : "attack on the player",
                      after == 1u ? (meet ? "blocked, blades met" : "blocked, game's guard rule") : "HIT",
                      std::min(dist, 999.0f), swing);
     }

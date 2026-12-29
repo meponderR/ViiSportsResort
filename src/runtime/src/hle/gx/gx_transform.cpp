@@ -214,7 +214,7 @@ extern "C" void GX__SetProjection_800399e0(uint32_t ma, uint32_t pt) {
     if (static_cast<GXProjectionType>(pt) == GX_PERSPECTIVE) ClampVrNearPlane(proj.m);
     mkw::vr::WsrVRObserveViewport(static_cast<GXProjectionType>(pt) == GX_PERSPECTIVE, g_viewportState);
     mkw::vr::WsrVRObserveProjection(static_cast<GXProjectionType>(pt) == GX_PERSPECTIVE,
-                                    g_viewportState[2], g_viewportState[3]);
+                                    g_viewportState[0], g_viewportState[1], g_viewportState[2], g_viewportState[3]);
     GxThread::Post(&GX__SetProjection_gx, proj, pt);
 }
 PPC_NATIVE_OVERRIDE_VOID(800399e0, GX__SetProjection_800399e0, (uint32_t ma, uint32_t pt), (ma, pt));
@@ -228,7 +228,8 @@ extern "C" void GX__SetProjectionv_80039A50(uint32_t pa) {
     UpdateProjectionVectorFromProjV(v);
     if (pt == GX_PERSPECTIVE) ClampVrNearPlane(proj.m);
     mkw::vr::WsrVRObserveViewport(pt == GX_PERSPECTIVE, g_viewportState);
-    mkw::vr::WsrVRObserveProjection(pt == GX_PERSPECTIVE, g_viewportState[2], g_viewportState[3]);
+    mkw::vr::WsrVRObserveProjection(pt == GX_PERSPECTIVE, g_viewportState[0], g_viewportState[1],
+                                    g_viewportState[2], g_viewportState[3]);
     GxThread::Post(&GX__SetProjection_gx, proj, static_cast<uint32_t>(pt));
 }
 PPC_NATIVE_OVERRIDE_VOID(80039A50, GX__SetProjectionv_80039A50, (uint32_t pa), (pa));

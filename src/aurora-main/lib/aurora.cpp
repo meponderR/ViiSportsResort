@@ -135,6 +135,8 @@ struct StereoSceneAnchor {
   };
   bool active = false;
   uint32_t localPlayerCount = 1;
+  uint32_t localPlayerIndex = 0;
+  uint32_t splitAxis = 0;
   std::array<float, 16> excludedSubviews{};
   uint32_t excludedSubviewCount = 0;
   float fade = 0.f; // aurora_set_stereo_fade
@@ -149,6 +151,8 @@ struct StereoSceneAnchor {
 // falls back to the recorded camera instead of freezing on a stale anchor.
 StereoSceneAnchor g_pendingSceneAnchor;
 uint32_t g_pendingStereoLocalPlayerCount = 1;
+uint32_t g_pendingStereoLocalPlayerIndex = 0;
+uint32_t g_pendingStereoSplitAxis = 0;
 std::array<float, 16> g_pendingStereoExcludedSubviews{};
 uint32_t g_pendingStereoExcludedSubviewCount = 0;
 float g_pendingStereoFade = 0.f;
@@ -2781,6 +2785,8 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx, u
   // pre-first-frame UINT32_MAX value to logical frame zero.
   ctx.logicalFrame = gfx::current_frame() + 1;
   gfx::set_stereo_local_player_count(sceneAnchor.localPlayerCount);
+  gfx::set_stereo_local_player_index(sceneAnchor.localPlayerIndex);
+  gfx::set_stereo_split_axis(sceneAnchor.splitAxis);
   gfx::set_stereo_excluded_subviews(sceneAnchor.excludedSubviews, sceneAnchor.excludedSubviewCount);
   ctx.scheduleBaseNanos = g_presentScheduleBaseNanos.load(std::memory_order_acquire);
   ctx.scheduleIntervalNanos = g_presentScheduleIntervalNanos.load(std::memory_order_acquire);
@@ -2791,7 +2797,9 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx, u
                     ctx.scheduleBaseNanos > g_retainedStereo.boundary &&
                     ctx.scheduleBaseNanos - g_retainedStereo.boundary <= ctx.scheduleIntervalNanos * 5 / 2 &&
                     g_retainedStereo.anchor.active == sceneAnchor.active &&
-                    g_retainedStereo.anchor.localPlayerCount == sceneAnchor.localPlayerCount;
+                    g_retainedStereo.anchor.localPlayerCount == sceneAnchor.localPlayerCount &&
+                    g_retainedStereo.anchor.localPlayerIndex == sceneAnchor.localPlayerIndex &&
+                    g_retainedStereo.anchor.splitAxis == sceneAnchor.splitAxis;
   stereo::SceneCameraMotion cameraMotion;
   if (continuous && gx::stereo_frame_interpolation_active() && sceneAnchor.localPlayerCount == 1 &&
       sceneAnchor.viewValid && g_retainedStereo.anchor.viewValid) {
@@ -3604,6 +3612,10 @@ void end_frame(uint64_t contentTag, imgui::HostFramePtr hostImGuiFrame) {
   StereoSceneAnchor sceneAnchor = g_pendingSceneAnchor;
   sceneAnchor.localPlayerCount = g_pendingStereoLocalPlayerCount;
   g_pendingStereoLocalPlayerCount = 1;
+  sceneAnchor.localPlayerIndex = g_pendingStereoLocalPlayerIndex;
+  g_pendingStereoLocalPlayerIndex = 0;
+  sceneAnchor.splitAxis = g_pendingStereoSplitAxis;
+  g_pendingStereoSplitAxis = 0;
   sceneAnchor.excludedSubviews = g_pendingStereoExcludedSubviews;
   sceneAnchor.excludedSubviewCount = g_pendingStereoExcludedSubviewCount;
   g_pendingStereoExcludedSubviewCount = 0;
@@ -3861,6 +3873,12 @@ void aurora_texture_memory_stats(int64_t* liveCount, int64_t* liveBytes, uint32_
 }
 void aurora_set_stereo_local_player_count(uint32_t count) {
   aurora::g_pendingStereoLocalPlayerCount = count >= 1 && count <= 4 ? count : 1;
+}
+void aurora_set_stereo_local_player_index(uint32_t index) {
+  aurora::g_pendingStereoLocalPlayerIndex = index <= 3 ? index : 0;
+}
+void aurora_set_stereo_split_axis(uint32_t axis) {
+  aurora::g_pendingStereoSplitAxis = axis == 1 ? 1 : 0;
 }
 void aurora_set_frame_worker_wait_callback(AuroraFrameWorkerWaitCallback callback) {
   aurora::g_frameWorkerWaitCallback.store(callback, std::memory_order_release);
