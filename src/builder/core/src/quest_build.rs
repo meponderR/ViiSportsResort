@@ -4,9 +4,11 @@ use crate::pipeline::FONT_NAMES;
 use crate::process::{Cancel, Log};
 use crate::{apk, launcher, ndk, Workspace};
 use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const KIT: &str = "tools/quest-kit";
 const SCHEMA: u32 = 1;
@@ -25,6 +27,10 @@ const LINK: &str = "-EL --fix-cortex-a53-843419 -z now -z relro -z max-page-size
 struct Kit {
     schema: u32,
     ndk: String,
+    /// SHA-256 of the sources the kit was compiled from (tools/quest_kit.py
+    /// `sources_hash()`). Kits made before sources hashing existed have no
+    /// `sources` field at all, which deserializes to `None` here.
+    sources: Option<String>,
     pch: String,
     /// Compile flags for the translated code, and for the files with the game's data.
     translated: Vec<String>,
@@ -50,8 +56,79 @@ impl Kit {
     fn read(ws: &Workspace) -> Result<Self> {
         let kit: Self = serde_json::from_slice(&fs::read(kit_file(ws))?).context("tools/quest-kit/kit.json is damaged")?;
         ensure!(kit.schema == SCHEMA && kit.ndk == ndk::VERSION, "The Quest files are from another version of the builder. Unpack the builder again.");
+        // A stale kit still links and runs, it just may lack current runtime
+        // code (e.g. netplay). Warn loudly but never fail the build on it:
+        // the user can still ship, and the fix is a kit rebuild either way.
+        if let Some(reason) = kit.stale_reason(ws) {
+            eprintln!("warning: the Quest kit in tools/quest-kit may be stale: {reason}. Rebuild it with `python tools/quest_kit.py` so the Quest app gets the current sources.");
+        }
         Ok(kit)
     }
+
+    /// Why this kit may predate the current sources, when its own metadata says so. `None` means
+    /// the recorded `sources` hash is present and (where it can be recomputed) current.
+    fn stale_reason(&self, ws: &Workspace) -> Option<String> {
+        let recorded = self.sources.as_deref().map(str::trim).filter(|hash| !hash.is_empty());
+        let recorded = match recorded {
+            Some(hash) => hash,
+            None => {
+                return Some("kit.json carries no `sources` hash: it was made before sources hashing (and before netplay), so the Quest app inside may not have working netplay".to_string());
+            }
+        };
+        match current_sources_hash(ws) {
+            Some(current) if current != recorded => Some(format!(
+                "kit.json `sources` hash {recorded} does not match the current sources ({current}): the kit was compiled from older sources"
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Recomputes tools/quest_kit.py `sources_hash()`: SHA-256 over
+/// `name\\0<sha256 of CRLF-normalised bytes>\\n` for every git-tracked or untracked,
+/// non-ignored file under src/runtime, src/aurora-main and src/android, in sorted order.
+/// Best-effort by design: `None` when there is no git checkout to hash (a released
+/// builder kit has no `.git`) or git fails, so the stale-kit guard stays warning-only
+/// and can never break a build.
+fn current_sources_hash(ws: &Workspace) -> Option<String> {
+    if !ws.root.join(".git").exists() {
+        return None;
+    }
+    let output = Command::new("git")
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src/runtime", "src/aurora-main", "src/android"])
+        .current_dir(&ws.root)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let listing = String::from_utf8_lossy(&output.stdout);
+    let mut names: Vec<&str> = listing.split('\0').filter(|name| !name.is_empty()).collect();
+    names.sort_unstable();
+    let mut total = Sha256::new();
+    for name in names {
+        let path = ws.at(name);
+        if !path.is_file() {
+            continue;
+        }
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(_) => continue,
+        };
+        // quest_kit.py hashes each file with CRLF folded to LF, so produce the same bytes.
+        let mut normalised = Vec::with_capacity(data.len());
+        let mut at = 0;
+        while at < data.len() {
+            if data[at] == b'\r' && at + 1 < data.len() && data[at + 1] == b'\n' {
+                at += 1;
+                continue;
+            }
+            normalised.push(data[at]);
+            at += 1;
+        }
+        total.update(format!("{name}\0{:x}\n", Sha256::digest(&normalised)));
+    }
+    Some(format!("{:x}", total.finalize()))
 }
 
 /// The generated files to compile: those in some of the translator's lists, which have full paths, named from the root.

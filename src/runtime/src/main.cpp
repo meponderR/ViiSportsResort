@@ -3,6 +3,7 @@
 #include <cctype>
 #include <chrono>
 #include <csignal>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -56,6 +57,12 @@
 #endif
 #endif
 #include <unistd.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+// Only the deterministic-clock FP-environment helper below touches MXCSR;
+// the header does not exist on AArch64, where that helper uses inline asm.
+#include <xmmintrin.h>
 #endif
 
 #include "abi_bridge.h"
@@ -123,6 +130,33 @@ void ServiceGuestTimingDuringAuroraFrameWait() {
     VI_HLE_ProcessRetracesDeferred(8);
     OS_HLE_ProcessAlarmsDeferred(8);
     Audio_HLE_PollDeferred();
+}
+
+// Cross-arch IEEE-754 denormal parity for lockstep netplay. A peer compiled
+// with -ffast-math (or a runtime that enables them) may run with FTZ/DAZ on
+// x86-64 or FZ/FZ16 in FPCR on AArch64, flushing denormals to zero where the
+// other peer computes them exactly; the guest-visible results then diverge
+// bit-wise and the periodic RAM checksum reports a false desync. Clearing
+// the flush bits makes denormal handling strict IEEE-754 on both arches.
+// Called once, right after netplay initialization, and only when the
+// deterministic clock is active, so ordinary play keeps its fast FP mode.
+void ConfigureDeterministicFloatEnv() {
+#if defined(__x86_64__) || defined(_M_X64)
+    // MXCSR: FTZ is bit 15 (0x8000), DAZ is bit 6 (0x0040).
+    unsigned int mxcsr = _mm_getcsr();
+    mxcsr &= ~0x8000u;
+    mxcsr &= ~0x0040u;
+    _mm_setcsr(mxcsr);
+#elif defined(__aarch64__)
+    // FPCR: FZ is bit 24, FZ16 is bit 19. Clearing both stops Android/Quest
+    // from flushing denormals differently from Windows x86-64.
+    std::uint64_t fpcr = 0;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    fpcr &= ~((std::uint64_t{1} << 24) | (std::uint64_t{1} << 19));
+    __asm__ volatile("msr fpcr, %0" ::"r"(fpcr));
+#endif
+    RT_LOG(RT_TAG_RUNTIME) << "[netplay] configured strict IEEE-754 FP environment for cross-arch parity"
+                           << std::endl;
 }
 
 void GxThreadFrameLog(char* buffer, uint32_t bufferSize, double windowSeconds, uint32_t frames) {
@@ -1665,6 +1699,9 @@ int RuntimeMain(int argc, char** argv) {
             }
             if (!mkw::netplay::Initialize(netplayConfig)) {
                 throw std::runtime_error("[netplay] failed to initialize the UDP socket; see [netplay] logs above.");
+            }
+            if (mkw::netplay::IsDeterministicClockActive()) {
+                ConfigureDeterministicFloatEnv();
             }
             if (netplayRole != mkw::netplay::Role::Off) {
                 // Discovering the NAND root creates the managed NAND and its

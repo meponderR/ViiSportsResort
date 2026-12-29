@@ -555,6 +555,31 @@ set_source_files_properties(src/vr/wsr_vr_culling.cpp PROPERTIES
     SKIP_UNITY_BUILD_INCLUSION ON
     SKIP_PRECOMPILE_HEADERS ON
     COMPILE_OPTIONS "${MKW_TRANSLATED_PPC_FP_OPTIONS}")
+# Cross-arch FP determinism (PCVR<->PCVR, Quest<->Quest, PCVR<->Quest): the TUs
+# below feed guest-visible state (lockstep inputs, VR sport state, Wiimote/KBM
+# samples) that must be bit-identical on x86-64 Windows and AArch64 Android.
+# The runtime targets compile with -ffast-math (cmake/RuntimeLibrary.cmake),
+# which would let the compiler reassociate/contraction-fold expressions and
+# flush denormals differently per arch, so these TUs opt back out exactly like
+# wsr_vr_culling.cpp above: source COMPILE_OPTIONS append after the target
+# options and therefore override -ffast-math for these TUs only. Unity/PCH
+# exclusion keeps a batchmate's flags from leaking in. The Aurora GPU targets
+# above deliberately keep -ffast-math: rendering is not part of the lockstep
+# checksum and stays fast.
+set_source_files_properties(
+    src/netplay/wsr_netplay.cpp
+    src/resort_wiimote_kbm.cpp
+    src/vr/wsr_vr_policy.cpp
+    src/vr/wsr_vr_swordplay.cpp
+    src/vr/wsr_vr_table_tennis.cpp
+    src/vr/wsr_vr_bowling.cpp
+    src/vr/wsr_vr_golf.cpp
+    src/vr/wsr_vr_archery.cpp
+    src/vr/wsr_vr_basketball.cpp
+    PROPERTIES
+    SKIP_UNITY_BUILD_INCLUSION ON
+    SKIP_PRECOMPILE_HEADERS ON
+    COMPILE_OPTIONS "${MKW_TRANSLATED_PPC_FP_OPTIONS}")
 if(MKW_PLATFORM_APPLE)
     list(REMOVE_ITEM SOURCES "${CMAKE_CURRENT_LIST_DIR}/src/guest_flat_memory.cpp")
     if(MKW_PLATFORM_MACOS_ARM64 OR MKW_PLATFORM_VISIONOS)

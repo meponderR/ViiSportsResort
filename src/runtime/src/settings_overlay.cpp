@@ -7,6 +7,7 @@
 #include "game_graphics_options.h"
 #include "log_export.h"
 #include "music_attenuation.h"
+#include "netplay/wsr_netplay.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "vr/camera_toggle.h"
@@ -237,6 +238,38 @@ int g_vrControllerMode = [] {
     }
     return 0;
 }();
+// [netplay] settings-panel edits, seeded from Config.toml with the same
+// role-aware defaults RuntimeMain uses (host listens on 27888 as player 0;
+// client on 27889 as player 1). The live session (mkw::netplay::GetConfig())
+// is only read for the status readout; edits are saved to Config.toml and
+// apply on the next launch, when RuntimeMain reads the section again.
+// Config spellings and menu labels are index-matched to mkw::netplay::Role.
+constexpr std::array<const char*, 3> kNetplayRoleNames{"off", "host", "client"};
+constexpr std::array<const char*, 3> kNetplayRoleLabels{"Off", "Host", "Client"};
+static_assert(static_cast<int>(mkw::netplay::Role::Off) == 0);
+static_assert(static_cast<int>(mkw::netplay::Role::Host) == 1);
+static_assert(static_cast<int>(mkw::netplay::Role::Client) == 2);
+int NetplayRoleFromConfig() {
+    const std::string role = RuntimeConfigFile::NetplayRole("off");
+    for (size_t i = 0; i < kNetplayRoleNames.size(); ++i) {
+        if (role == kNetplayRoleNames[i]) {
+            return static_cast<int>(i);
+        }
+    }
+    return 0;
+}
+int g_netplayRole = NetplayRoleFromConfig();
+std::string g_netplayPeerHost = RuntimeConfigFile::NetplayPeerHost();
+int g_netplayLocalPort =
+    static_cast<int>(RuntimeConfigFile::NetplayLocalPort(g_netplayRole == 2 ? 27889 : 27888));
+int g_netplayPeerPort =
+    static_cast<int>(RuntimeConfigFile::NetplayPeerPort(g_netplayRole == 2 ? 27888 : 27889));
+int g_netplayPlayerIndex =
+    static_cast<int>(RuntimeConfigFile::NetplayPlayerIndex(g_netplayRole == 2 ? 1 : 0));
+int g_netplayPlayerCount =
+    static_cast<int>(RuntimeConfigFile::NetplayPlayerCount(g_netplayRole == 0 ? 1 : 2));
+int g_netplayInputDelay = static_cast<int>(RuntimeConfigFile::NetplayInputDelay(2));
+std::string g_netplaySaveStatus;
 // SDL_SCANCODE_UNKNOWN means unbound, which is also what an unrecognised
 // name in the config file resolves to rather than silently picking a key.
 SDL_Scancode VrRecenterScancodeFromConfig() {
@@ -2027,6 +2060,139 @@ void DrawDiagnosticsSettings() {
     }
 }
 
+// Multiplayer (Netplay) menu: the live lockstep status, plus the [netplay]
+// section of Config.toml as it will be read on the next launch. Editing the
+// controls below never touches the running session (the UDP socket, ports
+// and player slots were fixed at startup); Save writes the whole section in
+// one parse-and-rewrite of Config.toml, the same EditConfigFile pattern the
+// per-setting RuntimeConfigFile setters use.
+void DrawNetplaySettings() {
+    ImGui::SeparatorText("Status");
+    if (mkw::netplay::IsNetplayEnabled()) {
+        ImGui::Text("Role: %s", kNetplayRoleLabels[static_cast<int>(mkw::netplay::GetConfig().role)]);
+        ImGui::Text("Local player: %u of %u players", static_cast<unsigned>(mkw::netplay::LocalPlayerIndex()),
+                    static_cast<unsigned>(mkw::netplay::PlayerCount()));
+    } else if (mkw::netplay::IsDeterministicClockActive()) {
+        ImGui::TextDisabled("Deterministic clock only: no peer session is running.");
+    } else {
+        ImGui::TextDisabled("Netplay is off. Set a role below, save, and restart both peers.");
+    }
+    ImGui::Text("Lockstep frame: %u", mkw::netplay::CurrentFrame());
+    ImGui::Text("Last sync hash: 0x%016llX", static_cast<unsigned long long>(mkw::netplay::LastSyncHash()));
+    ImGui::Text("Desyncs: %u", mkw::netplay::DesyncCount());
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("The sync hash is compared every desync-check interval; a desync count above\n"
+                          "zero means the peers' guest RAM diverged (different build, different\n"
+                          "inputs, or non-deterministic floating point). Both peers must run the\n"
+                          "same build.");
+    }
+
+    ImGui::SeparatorText("Settings (apply on restart)");
+    if (ImGui::Combo("Role", &g_netplayRole, kNetplayRoleLabels.data(),
+                     static_cast<int>(kNetplayRoleLabels.size()))) {
+        // Keep the seeded ports/slot coherent with the new role until the
+        // user edits them: the host listens on 27888 as player 0, a client
+        // on 27889 as player 1, each sends to the other's port.
+        if (g_netplayRole == 2) {
+            g_netplayLocalPort = 27889;
+            g_netplayPeerPort = 27888;
+            g_netplayPlayerIndex = 1;
+        } else {
+            g_netplayLocalPort = 27888;
+            g_netplayPeerPort = 27889;
+            g_netplayPlayerIndex = 0;
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Host: this side listens and is player 0. Client: this side connects to\n"
+                          "the peer IP below and is player 1. Off: single-player. Both peers\n"
+                          "must use the same game build.");
+    }
+    ImGui::SetNextItemWidth(Scaled(220.0f));
+    ImGui::InputText("Peer IP / host", g_netplayPeerHost.data(), g_netplayPeerHost.capacity() + 1,
+                     ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackResize,
+                     ExpressionResizeCallback, &g_netplayPeerHost);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Where a client sends its lockstep inputs: the host's IP address on\n"
+                          "your LAN, or a Tailscale / VPN address. Ignored while hosting.");
+    }
+    ImGui::SetNextItemWidth(Scaled(220.0f));
+    ImGui::InputInt("Local Port", &g_netplayLocalPort);
+    ImGui::SetNextItemWidth(Scaled(220.0f));
+    ImGui::InputInt("Peer Port", &g_netplayPeerPort);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("UDP ports, mirrored on the two peers: the host's local port is the\n"
+                          "client's peer port and vice versa (27888 <-> 27889 by default).\n"
+                          "Two processes on one PC also need distinct --user-data dirs.");
+    }
+    ImGui::SliderInt("Player Index", &g_netplayPlayerIndex, 0, 3);
+    ImGui::SliderInt("Players", &g_netplayPlayerCount, 1, 4);
+    ImGui::SliderInt("Input Delay (frames)", &g_netplayInputDelay, 1, 6);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Lockstep input delay in frames. Higher hides network jitter at the cost\n"
+                          "of input latency; 2 suits LAN / Tailscale, use 3+ on lossy links.");
+    }
+
+    if (ImGui::Button("Save Netplay Config (applies on restart)")) {
+        const int role = std::clamp(g_netplayRole, 0, 2);
+        const int localPort = std::clamp(g_netplayLocalPort, 1, 65535);
+        const int peerPort = std::clamp(g_netplayPeerPort, 1, 65535);
+        const int playerIndex = std::clamp(g_netplayPlayerIndex, 0, 3);
+        const int playerCount = std::clamp(g_netplayPlayerCount, 1, 4);
+        const int inputDelay = std::clamp(g_netplayInputDelay, 1, 6);
+        const std::string peerHost = g_netplayPeerHost.empty() ? "127.0.0.1" : g_netplayPeerHost;
+        const bool saved = RuntimeConfigFile::EditConfigFile(
+            [&](const std::string& text) -> std::optional<std::string> {
+                std::optional<std::string> updated = text;
+                const auto set = [&updated](const char* key, const std::string& value) {
+                    if (updated) {
+                        updated = RuntimeConfigFile::UpdateSettingText(*updated, "netplay", key, value);
+                    }
+                };
+                set("role", RuntimeConfigFile::FormatString(kNetplayRoleNames[static_cast<size_t>(role)]));
+                set("peer_host", RuntimeConfigFile::FormatString(peerHost));
+                set("local_port", std::to_string(localPort));
+                set("peer_port", std::to_string(peerPort));
+                set("player_index", std::to_string(playerIndex));
+                set("player_count", std::to_string(playerCount));
+                set("input_delay_frames", std::to_string(inputDelay));
+                return updated;
+            });
+        if (saved) {
+            // Mirror the file into the in-memory config, exactly like the
+            // RuntimeConfigFile setters do, so the panel and any later
+            // getter agree with what the next launch will read.
+            auto& config = RuntimeConfigFile::Mutable();
+            config.netplayRole = kNetplayRoleNames[static_cast<size_t>(role)];
+            config.netplayPeerHost = peerHost;
+            config.netplayLocalPort = static_cast<uint32_t>(localPort);
+            config.netplayPeerPort = static_cast<uint32_t>(peerPort);
+            config.netplayPlayerIndex = static_cast<uint32_t>(playerIndex);
+            config.netplayPlayerCount = static_cast<uint32_t>(playerCount);
+            config.netplayInputDelay = static_cast<uint32_t>(inputDelay);
+            g_netplayRole = role;
+            g_netplayLocalPort = localPort;
+            g_netplayPeerPort = peerPort;
+            g_netplayPlayerIndex = playerIndex;
+            g_netplayPlayerCount = playerCount;
+            g_netplayInputDelay = inputDelay;
+            g_netplayPeerHost = peerHost;
+            g_netplaySaveStatus = "Saved to Config.toml. Restart the game on both peers to apply.";
+        } else {
+            g_netplaySaveStatus = "Could not save: Config.toml did not parse or is not writable (see console.log).";
+        }
+    }
+    if (!g_netplaySaveStatus.empty()) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Scaled(380.0f));
+        if (g_netplaySaveStatus.rfind("Saved", 0) == 0) {
+            ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.0f), "%s", g_netplaySaveStatus.c_str());
+        } else {
+            ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1.0f), "%s", g_netplaySaveStatus.c_str());
+        }
+        ImGui::PopTextWrapPos();
+    }
+}
+
 void DrawFpsOverlay() {
     AuroraPresentTiming presentTiming{};
     aurora_get_present_timing(&presentTiming);
@@ -2264,6 +2430,11 @@ void DrawTopBar() {
 
     if (ImGui::BeginMenu("Diagnostics")) {
         DrawDiagnosticsSettings();
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Multiplayer (Netplay)")) {
+        DrawNetplaySettings();
         ImGui::EndMenu();
     }
 
@@ -2552,6 +2723,7 @@ void DrawVrSettingsPanelWindow() {
             tab("Controllers", DrawControllerSettings);
             tab("Audio", DrawAudioSettings);
             tab("Diagnostics", DrawDiagnosticsSettings);
+            tab("Multiplayer", DrawNetplaySettings);
             ImGui::EndTabBar();
         }
     }

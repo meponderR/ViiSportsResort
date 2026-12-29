@@ -85,12 +85,13 @@ enum : uint32_t {
 // ------------------------------------------------------------------------------------------------ bindings
 // First pass: fixed defaults, printed at startup. (Config.toml remapping comes with the settings page.)
 struct KeyBinding { SDL_Scancode key; uint32_t button; };
-constexpr std::array<KeyBinding, 17> kKeyBindings = {{
+constexpr std::array<KeyBinding, 19> kKeyBindings = {{
     {SDL_SCANCODE_Z, kBtnA},        {SDL_SCANCODE_X, kBtnB},
     {SDL_SCANCODE_1, kBtn1},        {SDL_SCANCODE_2, kBtn2},
     {SDL_SCANCODE_RETURN, kBtnPlus}, {SDL_SCANCODE_EQUALS, kBtnPlus},
     {SDL_SCANCODE_MINUS, kBtnMinus}, {SDL_SCANCODE_BACKSPACE, kBtnMinus},
     {SDL_SCANCODE_H, kBtnHome},
+    {SDL_SCANCODE_Q, kBtnMinus},   {SDL_SCANCODE_E, kBtnPlus},
     {SDL_SCANCODE_UP, kBtnUp},      {SDL_SCANCODE_DOWN, kBtnDown},
     {SDL_SCANCODE_LEFT, kBtnLeft},  {SDL_SCANCODE_RIGHT, kBtnRight},
     {SDL_SCANCODE_W, kBtnUp},       {SDL_SCANCODE_S, kBtnDown},
@@ -116,7 +117,12 @@ constexpr double kShakeG = 2.6;
 constexpr double kLeverM = 0.12;                 // wrist -> accelerometer distance for motion acceleration
 constexpr double kGravity = 9.81;
 constexpr double kMplsUnitRadPerSec = 2.0 * kPi; // KPAD mpls/angle: 1.0 = one revolution (per second)
-constexpr float kDist = 1.5f;                    // metres to the sensor bar
+constexpr float kDist = 1.5f;                     // metres to the sensor bar
+constexpr double kSwingRate = 10.0;       // rad/s quick-swing yaw/pitch rate (J/L/I/K)
+constexpr double kSwingYawMax = 0.95;     // rad bounded swing excursion
+constexpr double kSwingPitchMax = 0.75;   // rad
+constexpr double kSwingRampTau = 0.035;   // seconds to ramp swing velocity up
+constexpr double kSwingReturnTau = 0.08;  // seconds easing a swing back to rest
 
 // Sign conventions of KPAD's MotionPlus output relative to our remote frame (X right, Y up out of the button
 // face, Z towards the player; the remote points along -Z). Overridable with RESORT_MPLS_SIGNS="sx,sy,sz" and
@@ -242,7 +248,14 @@ struct Remote {
     int stepFrame = -1;
     uint64_t batch = 0;
     std::unordered_map<uint32_t,uint64_t> readerBatch;
-
+    // Keyboard/mouse virtual MotionPlus pose (netplay publishing + offline swings).
+    double kbSwingYaw = 0, kbSwingPitch = 0, kbSwingYawVel = 0, kbSwingPitchVel = 0;
+    double kbTime = 0, kbShakeStart = -1;
+    Vec3 kbPrevGyro{};
+    bool kbTilting = false;
+    double kbLastMouseX = 0, kbLastMouseY = 0;
+    bool kbLastMouseValid = false;
+    SDL_Window* kbLastMouseWindow = nullptr;
 };
 
 // One remote per WPAD channel (0..3). Offline/netplay-off only channel 0 is ever
@@ -282,9 +295,9 @@ void Announce() {
                  "[wiimote] virtual Wii Remote + MotionPlus on channel %u (keyboard/mouse or DualSense)\n"
                  "[wiimote]   pointer: mouse | A: left click / Z | B: right click / X | 1 / 2: 1 / 2\n"
                  "[wiimote]   +: Enter / = | -: Backspace / - | Home: H | D-pad: arrows / WASD\n"
-                 "[wiimote]   tilt (MotionPlus): hold Left Shift or middle mouse and move the mouse, wheel rolls\n"
-                 "[wiimote]   shake: Space | recenter: R\n"
-                 "[wiimote]   mouse capture: automatic while playing (F9 / F10 / Esc releases, click window to re-capture)\n",
+                 "[wiimote]   tilt (MotionPlus): hold Left Shift + mouse, wheel rolls | shake: Space\n"
+                 "[wiimote]   C: A+B | J/L/I/K: swing | WASD: stick/D-pad | Q/E: -/+ | R: recenter\n"
+                 "[wiimote]   netplay 2-window: mouse free between windows unless Left Shift held (tilt)\n",
                  g_currentChan);
 }
 
@@ -361,7 +374,10 @@ struct HostInput {
     Vec3 acc;
     bool accValid = false;
     double mouseX = 0, mouseY = 0;   // -1..1, +y down
-    double relX = 0, relY = 0;       // pixels since last read
+    double relX = 0, relY = 0;
+    double stickX = 0, stickY = 0;  // WASD / left stick, -1..1 (+y up)
+    int swingYawDir = 0, swingPitchDir = 0;  // J/L yaw, K/I pitch quick swings (-1..1)
+    double wheelSteps = 0;                   // wheel steps consumed by this read
     SDL_Window* window = nullptr;
     int w = 1, h = 1;
     int vpX = 0, vpY = 0, vpW = 1, vpH = 1;
@@ -370,6 +386,7 @@ struct HostInput {
 HostInput ReadHost() {
     HostInput in;
     in.window = SDL_GetKeyboardFocus();
+    if (!in.window) in.window = SDL_GetMouseFocus();  // 2-window netplay: hover-point before click
     in.focused = in.window != nullptr && !InputBindings::InputBlocked();
     SDL_Gamepad* pad = DualSenseGamepad();
     const SDL_JoystickID padId = pad ? SDL_GetGamepadID(pad) : 0;
@@ -437,6 +454,10 @@ HostInput ReadHost() {
         if (button(SDL_GAMEPAD_BUTTON_DPAD_DOWN)) in.hold |= kBtnDown;
         if (button(SDL_GAMEPAD_BUTTON_DPAD_LEFT)) in.hold |= kBtnLeft;
         if (button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) in.hold |= kBtnRight;
+        const float axisX = static_cast<float>(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX)) / 32767.0f;
+        const float axisY = static_cast<float>(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY)) / 32767.0f;
+        in.stickX = std::fabs(axisX) > 0.15f ? axisX : 0.0;
+        in.stickY = std::fabs(axisY) > 0.15f ? -axisY : 0.0;
         in.shake = button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
         in.recenter = button(SDL_GAMEPAD_BUTTON_RIGHT_STICK);
         return in;
@@ -445,13 +466,32 @@ HostInput ReadHost() {
     const SDL_MouseButtonFlags mouse = SDL_GetMouseState(&mx, &my);
     float rx = 0, ry = 0;
     SDL_GetRelativeMouseState(&rx, &ry);
-    if (!in.focused) return in;
+    in.wheelSteps = CurrentRemote().wheelSteps;
+    CurrentRemote().wheelSteps = 0;
+    if (!in.focused) {
+        CurrentRemote().kbLastMouseValid = false;
+        return in;
+    }
     SDL_GetWindowSize(in.window, &in.w, &in.h);
     ResortWiimote::ComputePointerViewportRect(in.w, in.h, in.vpX, in.vpY, in.vpW, in.vpH);
     in.mouseX = std::clamp(2.0 * (mx - in.vpX) / std::max(1, in.vpW) - 1.0, -1.0, 1.0);
     in.mouseY = std::clamp(2.0 * (my - in.vpY) / std::max(1, in.vpH) - 1.0, -1.0, 1.0);
-    in.relX = rx;
-    in.relY = ry;
+    // Relative deltas: SDL's relative state while the window is grabbed (offline
+    // tilt), else the absolute-position delta so netplay tilting works ungrabbed.
+    if (CurrentRemote().tilting) {
+        in.relX = rx;
+        in.relY = ry;
+        CurrentRemote().kbLastMouseValid = false;
+    } else {
+        if (CurrentRemote().kbLastMouseValid && CurrentRemote().kbLastMouseWindow == in.window) {
+            in.relX = mx - CurrentRemote().kbLastMouseX;
+            in.relY = my - CurrentRemote().kbLastMouseY;
+        }
+        CurrentRemote().kbLastMouseX = mx;
+        CurrentRemote().kbLastMouseY = my;
+        CurrentRemote().kbLastMouseWindow = in.window;
+        CurrentRemote().kbLastMouseValid = true;
+    }
     int count = 0;
     const bool* keys = SDL_GetKeyboardState(&count);
     auto down = [&](SDL_Scancode s) { return keys && s < count && keys[s]; };
@@ -459,6 +499,11 @@ HostInput ReadHost() {
         if (down(b.key)) in.hold |= b.button;
     if (mouse & SDL_BUTTON_LMASK) in.hold |= kBtnA;
     if (mouse & SDL_BUTTON_RMASK) in.hold |= kBtnB;
+    if (down(SDL_SCANCODE_C)) in.hold |= kBtnA | kBtnB;  // C: A+B simultaneous combo
+    in.stickX = (down(SDL_SCANCODE_D) ? 1.0 : 0.0) - (down(SDL_SCANCODE_A) ? 1.0 : 0.0);
+    in.stickY = (down(SDL_SCANCODE_W) ? 1.0 : 0.0) - (down(SDL_SCANCODE_S) ? 1.0 : 0.0);
+    in.swingYawDir = (down(SDL_SCANCODE_L) ? 1 : 0) - (down(SDL_SCANCODE_J) ? 1 : 0);
+    in.swingPitchDir = (down(SDL_SCANCODE_I) ? 1 : 0) - (down(SDL_SCANCODE_K) ? 1 : 0);
     in.tilt = down(kKeyTilt) || (mouse & SDL_BUTTON_MMASK);
     in.shake = down(kKeyShake);
     in.recenter = down(kKeyRecenter);
@@ -498,6 +543,163 @@ Mat3 Mat3FromQuat(const std::array<float, 4>& q) {
     return r;
 }
 
+// Inverse of Mat3FromQuat ([x,y,z,w] -> matrix above): robust branch by largest
+// diagonal, normalised, canonical w >= 0. Matrix round-trips through
+// Mat3FromQuat for every finite rotation.
+std::array<float, 4> QuatFromMat3(const Mat3& r) {
+    double x = 0.0, y = 0.0, z = 0.0, w = 1.0;
+    const double trace = r.m[0][0] + r.m[1][1] + r.m[2][2];
+    if (trace > 0.0) {
+        const double s = std::sqrt(trace + 1.0) * 2.0;
+        w = 0.25 * s;
+        x = (r.m[2][1] - r.m[1][2]) / s;
+        y = (r.m[0][2] - r.m[2][0]) / s;
+        z = (r.m[1][0] - r.m[0][1]) / s;
+    } else if (r.m[0][0] > r.m[1][1] && r.m[0][0] > r.m[2][2]) {
+        const double s = std::sqrt(1.0 + r.m[0][0] - r.m[1][1] - r.m[2][2]) * 2.0;
+        w = (r.m[2][1] - r.m[1][2]) / s;
+        x = 0.25 * s;
+        y = (r.m[0][1] + r.m[1][0]) / s;
+        z = (r.m[0][2] + r.m[2][0]) / s;
+    } else if (r.m[1][1] > r.m[2][2]) {
+        const double s = std::sqrt(1.0 + r.m[1][1] - r.m[0][0] - r.m[2][2]) * 2.0;
+        w = (r.m[0][2] - r.m[2][0]) / s;
+        x = (r.m[0][1] + r.m[1][0]) / s;
+        y = 0.25 * s;
+        z = (r.m[1][2] + r.m[2][1]) / s;
+    } else {
+        const double s = std::sqrt(1.0 + r.m[2][2] - r.m[0][0] - r.m[1][1]) * 2.0;
+        w = (r.m[1][0] - r.m[0][1]) / s;
+        x = (r.m[0][2] + r.m[2][0]) / s;
+        y = (r.m[1][2] + r.m[2][1]) / s;
+        z = 0.25 * s;
+    }
+    const double norm = std::sqrt(x * x + y * y + z * z + w * w);
+    if (!std::isfinite(norm) || norm <= 1e-12) return {0.0f, 0.0f, 0.0f, 1.0f};
+    x /= norm; y /= norm; z /= norm; w /= norm;
+    if (w < 0.0) { x = -x; y = -y; z = -z; w = -w; }
+    return {static_cast<float>(x), static_cast<float>(y), static_cast<float>(z), static_cast<float>(w)};
+}
+
+// One axis of a quick swing: velocity ramps to +/-kSwingRate while held, the
+// offset is bounded, and on release it eases back to rest (slowly enough that
+// the return does not read as a counter-swing).
+void UpdateSwingOffset(double& offset, double& vel, int dir, double maxVel, double maxOffset, double dt) {
+    if (dir != 0) {
+        const double target = static_cast<double>(dir) * maxVel;
+        vel += (target - vel) * (1.0 - std::exp(-dt / kSwingRampTau));
+        offset += vel * dt;
+    } else {
+        const double returnVel = std::clamp(-offset * 4.0, -0.5 * maxVel, 0.5 * maxVel);
+        vel += (returnVel - vel) * (1.0 - std::exp(-dt / kSwingReturnTau));
+        offset += vel * dt;
+        if (std::fabs(offset) < 0.002 && std::fabs(vel) < 0.05) { offset = 0.0; vel = 0.0; }
+    }
+    if (offset > maxOffset) { offset = maxOffset; if (vel > 0.0) vel *= 0.2; }
+    if (offset < -maxOffset) { offset = -maxOffset; if (vel < 0.0) vel *= 0.2; }
+}
+
+struct KbPose {
+    Mat3 R;
+    Vec3 gyro;
+    Vec3 acc{0.0, -1.0, 0.0};
+    double roll = 0.0;
+};
+
+// Advance the keyboard/mouse virtual pose by one frame: mouse aim base, Left
+// Shift tilt deltas, wheel roll, J/L/I/K swing offsets, shake. Returns the
+// Orientation() pose plus analytic body gyro and accelerometer (gravity +
+// wrist lever/sensor impulse), mirroring StepFromHost's offline maths.
+KbPose AdvanceKbVirtualPose(Remote& r, const HostInput& host, double dt) {
+    dt = std::clamp(dt, 1.0 / 240.0, 0.1);
+    const bool recentered = host.recenter;
+    double startYaw = r.yaw, startPitch = r.pitch, startRoll = r.roll;
+    if (recentered) {
+        r.yaw = r.pitch = r.roll = 0.0;
+        r.kbSwingYaw = r.kbSwingPitch = r.kbSwingYawVel = r.kbSwingPitchVel = 0.0;
+        r.easeLeft = 0.0;
+        startYaw = startPitch = startRoll = 0.0;
+    }
+    if (!recentered) r.roll += host.wheelSteps * kRollDegPerWheelStep * kDeg;
+
+    const bool tilting = host.focused && host.tilt && !recentered;
+    if (tilting) {
+        r.kbTilting = true;
+        r.yaw += std::clamp(host.relX, -400.0, 400.0) * kTiltDegPerPixel * kDeg;
+        r.pitch -= std::clamp(host.relY, -400.0, 400.0) * kTiltDegPerPixel * kDeg;
+    } else {
+        if (r.kbTilting) { r.kbTilting = false; r.easeLeft = 0.25; }
+        if (host.focused && !recentered) {
+            const double targetYaw = std::atan(host.mouseX * std::tan(kHalfFovX));
+            const double targetPitch = std::atan(-host.mouseY * std::tan(kHalfFovY));
+            if (r.easeLeft > 0.0) {
+                const double k = 1.0 - std::exp(-dt / kReturnTau);
+                r.yaw += std::remainder(targetYaw - r.yaw, 2.0 * kPi) * k;
+                r.pitch += (targetPitch - r.pitch) * k;
+                r.easeLeft -= dt;
+            } else {
+                r.yaw = targetYaw;
+                r.pitch = targetPitch;
+            }
+        }
+    }
+    if (recentered) r.easeLeft = 0.25;  // ease back to the mouse from next frame
+    r.pitch = std::clamp(r.pitch, -kMaxPitch, kMaxPitch);
+    r.yaw = std::remainder(r.yaw, 2.0 * kPi);
+    r.roll = std::remainder(r.roll, 2.0 * kPi);
+
+    UpdateSwingOffset(r.kbSwingYaw, r.kbSwingYawVel, host.swingYawDir, kSwingRate, kSwingYawMax, dt);
+    UpdateSwingOffset(r.kbSwingPitch, r.kbSwingPitchVel, host.swingPitchDir, kSwingRate, kSwingPitchMax, dt);
+    if (recentered) r.kbSwingYaw = r.kbSwingPitch = r.kbSwingYawVel = r.kbSwingPitchVel = 0.0;
+
+    double yawRate = std::remainder(r.yaw - startYaw, 2.0 * kPi) / dt + r.kbSwingYawVel;
+    double pitchRate = (r.pitch - startPitch) / dt + r.kbSwingPitchVel;
+    const double rollRate = std::remainder(r.roll - startRoll, 2.0 * kPi) / dt;
+
+    const double totalYaw = std::remainder(r.yaw + r.kbSwingYaw, 2.0 * kPi);
+    const double totalPitch = std::clamp(r.pitch + r.kbSwingPitch, -kMaxPitch, kMaxPitch);
+    const double totalRoll = r.roll;
+
+    // Body gyro of Orientation(yaw,pitch,roll) = RotY(-yaw) RotX(pitch) RotZ(-roll):
+    // pre-roll (pitchRate, -yawRate*cos(pitch), yawRate*sin(pitch)-rollRate).
+    const double wy0 = -yawRate * std::cos(totalPitch);
+    const double cr = std::cos(totalRoll), sr = std::sin(totalRoll);
+    Vec3 gyro{cr * pitchRate - sr * wy0, sr * pitchRate + cr * wy0, yawRate * std::sin(totalPitch) - rollRate};
+    if (recentered) gyro = {};
+    gyro.x = std::clamp(gyro.x, -25.0, 25.0);
+    gyro.y = std::clamp(gyro.y, -25.0, 25.0);
+    gyro.z = std::clamp(gyro.z, -25.0, 25.0);
+    if (!std::isfinite(gyro.x) || !std::isfinite(gyro.y) || !std::isfinite(gyro.z)) gyro = {};
+
+    KbPose pose;
+    pose.R = Orientation(totalYaw, totalPitch, totalRoll);
+    pose.gyro = gyro;
+    pose.roll = totalRoll;
+    Vec3 acc = Apply(Transpose(pose.R), Vec3{0.0, -1.0, 0.0});
+    if (!recentered) {
+        const Vec3 alpha = (gyro - r.kbPrevGyro) * (1.0 / dt);
+        const Vec3 lever{0.0, 0.0, -kLeverM};
+        const Vec3 aLin = Cross(alpha, lever) + Cross(gyro, Cross(gyro, lever));
+        acc = acc - aLin * (1.0 / kGravity);
+    }
+    r.kbTime += dt;
+    if (host.shake && r.kbShakeStart < 0.0) r.kbShakeStart = r.kbTime;
+    if (!host.shake) r.kbShakeStart = -1.0;
+    if (r.kbShakeStart >= 0.0) {
+        const double ph = 2.0 * kPi * kShakeHz * (r.kbTime - r.kbShakeStart);
+        acc = acc + Vec3{0.0, kShakeG * std::sin(ph), 0.5 * kShakeG * std::sin(ph)};
+    }
+    const auto clampAcc = [](double v, double fallback) {
+        return std::isfinite(v) ? std::clamp(v, -3.5, 3.5) : fallback;
+    };
+    acc.x = clampAcc(acc.x, 0.0);
+    acc.y = clampAcc(acc.y, -1.0);
+    acc.z = clampAcc(acc.z, 0.0);
+    pose.acc = acc;
+    r.kbPrevGyro = gyro;
+    return pose;
+}
+
 // ------------------------------------------------------------------------------------------------ netplay input conversion
 // Local capture -> NetPlayerInput (published so AdvanceDeterministicFrame can send it) and
 // synchronized NetPlayerInput -> OpenXRWiiRemoteSample (fed to StepOpenXR for every slot,
@@ -532,18 +734,16 @@ void PublishLocalFromXr(const mkw::vr::OpenXRWiiRemoteSample& xr, uint32_t chan)
     mkw::netplay::PublishLocalInput(in);
 }
 
-void PublishLocalFromHost(const HostInput& host, uint32_t chan) {
+void PublishLocalFromHost(const HostInput& host, uint32_t chan, double dt) {
+    if (chan >= 4) return;
     mkw::netplay::NetPlayerInput in{};
     in.frame = mkw::netplay::CurrentFrame();
     in.slot = static_cast<uint8_t>(chan);
     in.flags = mkw::netplay::kInputFlagValid;
     in.hold = static_cast<uint16_t>(host.hold & 0xFFFFu);
     if (host.recenter) in.extra_buttons |= mkw::netplay::kExtraBtnRecenter;
-    if (host.focused && !host.controller) {
-        in.flags |= mkw::netplay::kInputFlagPointerValid;
-        in.pointer[0] = static_cast<float>(host.mouseX);
-        in.pointer[1] = static_cast<float>(host.mouseY);
-    }
+    in.stick[0] = static_cast<float>(std::clamp(host.stickX, -1.0, 1.0));
+    in.stick[1] = static_cast<float>(std::clamp(host.stickY, -1.0, 1.0));
     if (host.controller) {
         in.flags |= mkw::netplay::kInputFlagAngVelValid;
         in.angular_velocity[0] = static_cast<float>(host.gyro.x);
@@ -553,6 +753,29 @@ void PublishLocalFromHost(const HostInput& host, uint32_t chan) {
             in.acc[0] = static_cast<float>(host.acc.x);
             in.acc[1] = static_cast<float>(host.acc.y);
             in.acc[2] = static_cast<float>(host.acc.z);
+        }
+        in.nunchuk_acc[0] = in.acc[0]; in.nunchuk_acc[1] = in.acc[1]; in.nunchuk_acc[2] = in.acc[2];
+    } else {
+        // Full MotionPlus + Nunchuk publishing: virtual orientation (mouse aim +
+        // Shift tilt + wheel roll + J/L/I/K swings), analytic gyro, gravity +
+        // swing/shake accelerometer, WASD stick, horizon from roll.
+        const KbPose pose = AdvanceKbVirtualPose(g_remotes[chan], host, dt);
+        in.flags |= mkw::netplay::kInputFlagOrientValid | mkw::netplay::kInputFlagAngVelValid;
+        const std::array<float, 4> q = QuatFromMat3(pose.R);
+        for (int i = 0; i < 4; ++i) in.orientation[i] = q[static_cast<size_t>(i)];
+        in.angular_velocity[0] = static_cast<float>(pose.gyro.x);
+        in.angular_velocity[1] = static_cast<float>(pose.gyro.y);
+        in.angular_velocity[2] = static_cast<float>(pose.gyro.z);
+        in.acc[0] = static_cast<float>(pose.acc.x);
+        in.acc[1] = static_cast<float>(pose.acc.y);
+        in.acc[2] = static_cast<float>(pose.acc.z);
+        in.nunchuk_acc[0] = in.acc[0]; in.nunchuk_acc[1] = in.acc[1]; in.nunchuk_acc[2] = in.acc[2];
+        in.horizon[0] = static_cast<float>(std::cos(pose.roll));
+        in.horizon[1] = static_cast<float>(-std::sin(pose.roll));
+        if (host.focused) {
+            in.flags |= mkw::netplay::kInputFlagPointerValid;
+            in.pointer[0] = static_cast<float>(std::clamp(host.mouseX, -1.0, 1.0));
+            in.pointer[1] = static_cast<float>(std::clamp(host.mouseY, -1.0, 1.0));
         }
     }
     mkw::netplay::PublishLocalInput(in);
@@ -587,7 +810,8 @@ uint32_t StepController(const HostInput& in, uint32_t chan);
 uint32_t StepFromHost(uint32_t maxSamples, double dt, uint32_t chan, const HostInput& in);
 void ProcessMotionPlus(Sample& s, uint32_t channel = 0);
 
-uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& xr, double dt, uint32_t chan) {
+uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& xr, double dt, uint32_t chan,
+                     bool preservePublishedPose = false) {
     Remote& r = CurrentRemote();
     // Single-player headset/scene policy (WsrVR*) reads local headset state that
     // differs between peers. In netplay, disable asymmetric local-only mutations
@@ -638,7 +862,7 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
     }
     // (The Golf auto-recenter keeps the yaw reference: at address the controller points down and has
     // no usable horizontal heading.)
-    if (sceneId != 4 && (!r.openxrHasRefYaw || (wantRecenter && !r.recenterHeld && (golfAddress & 4u) == 0u)) &&
+    if (!preservePublishedPose && sceneId != 4 && (!r.openxrHasRefYaw || (wantRecenter && !r.recenterHeld && (golfAddress & 4u) == 0u)) &&
         xr.orientation_valid) {
         const double fwdX = -rawR.m[0][2];
         const double fwdZ = -rawR.m[2][2];
@@ -702,8 +926,8 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
     } else if (sceneId >= 4) {
         hold &= ~mkw::vr::wii_remote::kButtonC;
     }
-    if (sceneId == 14 || sceneId == 12 || sceneId == 5 || sceneId == 10 || sceneId == 13 || sceneId == 16 ||
-        (localPolicy && sceneId == 6 && mkw::vr::WsrVRArcFirstPersonActive())) {
+    if (!preservePublishedPose && (sceneId == 14 || sceneId == 12 || sceneId == 5 || sceneId == 10 || sceneId == 13 || sceneId == 16 ||
+        (localPolicy && sceneId == 6 && mkw::vr::WsrVRArcFirstPersonActive()))) {
         // Wakeboarding: both hands grip the tow handle, and Minus (left X) chooses free cruising. Held down by the
         // grip, X would be no new press.
         // Archery: the left hand grips the bow.
@@ -712,7 +936,7 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
         hold &= ~mkw::vr::wii_remote::kButtonMinus;
     }
     // User (2026-12-14 / 2026-12-19): Minus on left X; + stays on the left Menu button across all scenes.
-    hold &= ~mkw::vr::wii_remote::kButtonPlus;
+    if (!preservePublishedPose) hold &= ~mkw::vr::wii_remote::kButtonPlus;
     if (xr.left_menu) hold |= mkw::vr::wii_remote::kButtonPlus;
     if (xr.left_x) hold |= mkw::vr::wii_remote::kButtonMinus;
     if (localPolicy && mkw::vr::WsrVRBskFirstPersonActive()) {
@@ -743,9 +967,9 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
         if (golfAddress & 2u) hold |= mkw::vr::wii_remote::kButtonB;
     }
 
-    const Mat3 refRot = (localPolicy && sceneId == 4)
+    const Mat3 refRot = preservePublishedPose ? Mat3{} : ((localPolicy && sceneId == 4)
                             ? RotY(static_cast<double>(mkw::vr::WsrVRSwordplayYawOffset()))
-                            : RotY(r.openxrRefYaw);
+                            : RotY(r.openxrRefYaw));
     Mat3 targetR = xr.orientation_valid ? Mul(refRot, rawR) : r.prevR;
     // Skydiving: the Mii takes the controller's own pose in the world, whatever the game's camera does.
     float omkR[9], omkSeat[9];
@@ -808,7 +1032,9 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
         r.calibratingPrev = calibrating;
         std::fprintf(stderr, "[wiimote] MotionPlus calibration %s\n", calibrating ? "started, remote held still" : "done");
     }
-    const bool golfFrozen = sceneId == 14 || arcFrozen || calibrating;
+    // Netplay keyboard/mouse poses are published complete: never freeze/clobber
+    // their orientation or accelerometer here (deterministic on both peers).
+    const bool golfFrozen = !preservePublishedPose && (sceneId == 14 || arcFrozen || calibrating);
     Mat3 golfR = targetR;
     if (golfFrozen) {
         if (!r.golfFrozenValid) {
@@ -907,9 +1133,19 @@ uint32_t StepFromHost(uint32_t maxSamples, double dt, uint32_t chan, const HostI
 
     // Pointer / tilt target for the end of this frame.
     const double startYaw = r.yaw, startPitch = r.pitch, startRoll = r.roll;
-    double endYaw = r.yaw, endPitch = r.pitch, endRoll = r.roll + r.wheelSteps * kRollDegPerWheelStep * kDeg;
+    double endYaw = r.yaw, endPitch = r.pitch, endRoll = r.roll + in.wheelSteps * kRollDegPerWheelStep * kDeg;
     r.wheelSteps = 0;
     if (in.recenter) endYaw = endPitch = endRoll = 0;
+    // Quick MotionPlus swings (J/L/I/K): bounded offsets on top of the aim base,
+    // easing back to rest so repeated slashes stay centred on the pointer.
+    const double swingStartYaw = in.recenter ? 0.0 : r.kbSwingYaw;
+    const double swingStartPitch = in.recenter ? 0.0 : r.kbSwingPitch;
+    if (in.recenter) r.kbSwingYaw = r.kbSwingPitch = r.kbSwingYawVel = r.kbSwingPitchVel = 0.0;
+    UpdateSwingOffset(r.kbSwingYaw, r.kbSwingYawVel, in.swingYawDir, kSwingRate, kSwingYawMax, dt);
+    UpdateSwingOffset(r.kbSwingPitch, r.kbSwingPitchVel, in.swingPitchDir, kSwingRate, kSwingPitchMax, dt);
+    if (in.recenter) r.kbSwingYaw = r.kbSwingPitch = r.kbSwingYawVel = r.kbSwingPitchVel = 0.0;
+    const double swingEndYaw = r.kbSwingYaw;
+    const double swingEndPitch = r.kbSwingPitch;
 
     if (in.focused && in.tilt) {
         if (!r.tilting) {
@@ -964,11 +1200,13 @@ uint32_t StepFromHost(uint32_t maxSamples, double dt, uint32_t chan, const HostI
         const double t = static_cast<double>(i + 1) / n;
         Sample s;
         s.hold = in.hold;
-        const double yaw = startYaw + std::remainder(endYaw - startYaw, 2 * kPi) * t;
-        const double pitch = startPitch + (endPitch - startPitch) * t;
+        const double yaw = startYaw + std::remainder(endYaw - startYaw, 2 * kPi) * t + swingStartYaw + (swingEndYaw - swingStartYaw) * t;
+        const double pitch = std::clamp(startPitch + (endPitch - startPitch) * t + swingStartPitch + (swingEndPitch - swingStartPitch) * t, -kMaxPitch, kMaxPitch);
         const double roll = startRoll + std::remainder(endRoll - startRoll, 2 * kPi) * t;
         s.R = Orientation(yaw, pitch, roll);
         s.roll = roll;
+        s.stickX = std::clamp(in.stickX, -1.0, 1.0);
+        s.stickY = std::clamp(in.stickY, -1.0, 1.0);
         s.gyro = AngularVelocity(r.prevR, s.R, sdt);
         r.simTime += sdt;
 
@@ -1238,7 +1476,7 @@ uint32_t Step(uint32_t maxSamples, uint32_t chan) {
             haveXrLive = true;
         } else {
             hostLive = ReadHost();
-            PublishLocalFromHost(hostLive, chan);
+            PublishLocalFromHost(hostLive, chan, dt);
             haveHostLive = true;
         }
     }
@@ -1246,7 +1484,8 @@ uint32_t Step(uint32_t maxSamples, uint32_t chan) {
     if (mkw::netplay::ReadSlotInput(chan, netIn) &&
         (netIn.flags & mkw::netplay::kInputFlagValid) != 0) {
         const mkw::vr::OpenXRWiiRemoteSample xrSync = XrFromNet(netIn);
-        return StepOpenXR(maxSamples, xrSync, dt, chan);
+        return StepOpenXR(maxSamples, xrSync, dt, chan,
+                   (netIn.flags & mkw::netplay::kInputFlagVrActive) == 0);
     }
     // Lockstep pipeline not filled yet (first input_delay_frames): BOTH local and
     // remote slots MUST step the exact same neutral sample through StepOpenXR so
@@ -1264,8 +1503,21 @@ uint32_t LocalChannel() {
 
 bool IsLocalChannel(uint32_t chan) { return chan == LocalChannel(); }
 
+bool TiltKeyDown() {
+    int count = 0;
+    const bool* keys = SDL_GetKeyboardState(&count);
+    return keys != nullptr && SDL_SCANCODE_LSHIFT < count && keys[SDL_SCANCODE_LSHIFT];
+}
+
 bool CursorShouldHide() {
     const uint32_t chan = LocalChannel();
+    if (mkw::netplay::IsNetplayEnabled()) {
+        // 2-window local testing: keep the mouse free between the Host and
+        // Client windows; grab/hide only while actively tilting (Left Shift).
+        return VirtualRemoteActive(chan) && !OpenXRWiiRemoteActive() && !DualSenseGamepad() &&
+               SDL_GetKeyboardFocus() != nullptr && !InputBindings::InputBlocked() &&
+               !g_remotes[chan].mouseReleasedByUser && TiltKeyDown();
+    }
     return VirtualRemoteActive(chan) && !OpenXRWiiRemoteActive() && !DualSenseGamepad() &&
            SDL_GetKeyboardFocus() != nullptr && !InputBindings::InputBlocked() &&
            !g_remotes[chan].mouseReleasedByUser;

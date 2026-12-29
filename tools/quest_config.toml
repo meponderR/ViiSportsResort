@@ -30,3 +30,22 @@ performance_level = "boost"
 [diagnostics]
 openxr_logging = true
 wsr_shape_census = false
+
+[netplay]
+# Lockstep netplay over UDP (PCVR<->PCVR, Quest<->Quest, PCVR<->Quest). Both
+# peers must run the same game build and mirror each other's ports:
+#   Quest 1 (host):   role = "host"   (player 0, listens on local_port 27888)
+#   Quest 2 or PC:    role = "client", peer_host = "<HOST_IP>"
+#                     (player 1; mirror the ports: local 27889, peer 27888)
+# "off" (the default) is ordinary single-player. Note: the command-line
+# --netplay-host / --netplay-client <ip> options override this section.
+role = "off"
+peer_host = "127.0.0.1"
+local_port = 27888
+peer_port = 27889
+player_index = 0
+player_count = 2
+# input_delay_frames: lockstep input delay in frames (2 suits LAN/Tailscale).
+input_delay_frames = 2
+# desync_check_interval: compare the RAM checksum every N frames (0 = off).
+desync_check_interval = 120
