@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -3157,7 +3158,8 @@ static void push_resolved_draw(const ResolvedDraw& draw) {
             break;
           }
         }
-        if (!seen && s_sigCount < s_sigs.size()) {
+        static const bool s_shadowLog = std::getenv("AURORA_SHADOW_LOG") != nullptr;
+        if (s_shadowLog && !seen && s_sigCount < s_sigs.size()) {
           s_sigs[s_sigCount++] = sig;
           std::string others;
           for (int j = 0; j < static_cast<int>(info.sampledTextures.size()); ++j) {
@@ -3205,7 +3207,8 @@ static void push_resolved_draw(const ResolvedDraw& draw) {
         static std::array<uint64_t, 96> s_afterSigs{};
         static uint32_t s_afterCount = 0;
         const auto end = s_afterSigs.begin() + s_afterCount;
-        if (s_afterCount < s_afterSigs.size() && std::find(s_afterSigs.begin(), end, sig) == end) {
+        static const bool s_shadowAfterLog = std::getenv("AURORA_SHADOW_LOG") != nullptr;
+        if (s_shadowAfterLog && s_afterCount < s_afterSigs.size() && std::find(s_afterSigs.begin(), end, sig) == end) {
           s_afterSigs[s_afterCount++] = sig;
           for (int i = 0; i < static_cast<int>(info.sampledTextures.size()); ++i) {
             if (info.sampledTextures.test(i)) {

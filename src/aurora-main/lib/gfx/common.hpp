@@ -424,7 +424,7 @@ bool prepare_late_stereo_replay(SealedFrame& frame, wgpu::CommandEncoder& cmd, c
 // window mirroring the eyes or black), encode_sealed_frame stops it after the last pass whose EFB
 // copy the eye replays sample.
 void render(SealedFrame& frame, wgpu::CommandEncoder& cmd, int32_t interpolatedFrame = -1, bool finalize = true,
-            int32_t nativeRenderLastPass = INT32_MAX);
+            int32_t nativeRenderLastPass = INT32_MAX, bool skipRemoteSplitPasses = false);
 // Index of the last recorded pass that resolves an EFB copy other than the display copy, or -1
 // when no pass does: everything after it exists only for the presented image.
 int32_t last_pass_feeding_replay(const SealedFrame& frame) noexcept;

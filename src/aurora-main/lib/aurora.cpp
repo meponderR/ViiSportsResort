@@ -3048,13 +3048,21 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   // the seal and is not an immersive replay (the virtual screen across a transition) builds its eyes
   // from the whole image, so the retained case is only taken without one.
   const bool eyesFromRetainedReplay = ctx.retainStereo && !ctx.stereoReplay.has_value();
+  uint32_t partnerIdx = 0;
+  const bool partnerPipActive =
+      (immersiveReplay || ctx.retainStereo) && stereo_overlay::partner_pip_active(partnerIdx);
+  const bool skipUnusedNative =
+      mirrorPlan != MirrorPlan::Mono && (immersiveReplay || eyesFromRetainedReplay) &&
+      g_captureFrame.load(std::memory_order_acquire) == UINT32_MAX;
   int32_t nativeRenderLastPass = INT32_MAX;
-  if (mirrorPlan != MirrorPlan::Mono && (immersiveReplay || eyesFromRetainedReplay) &&
-      g_captureFrame.load(std::memory_order_acquire) == UINT32_MAX) {
+  if (skipUnusedNative) {
     nativeRenderLastPass = gfx::last_pass_feeding_replay(sealedFrame);
   }
+  const bool skipRemoteSplitPasses =
+      skipUnusedNative && ctx.localPlayerCount > 1u && !partnerPipActive;
   encode_steps::mark();
-  gfx::render(sealedFrame, encoder, -1, !immersiveReplay && !ctx.retainStereo, nativeRenderLastPass);
+  gfx::render(sealedFrame, encoder, -1, !immersiveReplay && !ctx.retainStereo, nativeRenderLastPass,
+              skipRemoteSplitPasses);
   encode_steps::add(encode_steps::Native);
   // The wrist panel's sections (aurora_set_stereo_watch_quad), from the passes the eyes replay: drawn
   // every immersive frame that tags any, so the panel is current whenever it is raised.
@@ -3078,8 +3086,7 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
       }
     }
     // Live 3D Partner TV / low-opacity floating screen: only when enabled (0 GPU cost when OFF).
-    uint32_t partnerIdx = 0;
-    if (stereo_overlay::partner_pip_active(partnerIdx)) {
+    if (partnerPipActive) {
       gfx::WatchSection pipView{};
       if (gfx::render_partner_pip(sealedFrame, encoder, pipView, partnerIdx, ctx.localPlayerCount, ctx.splitAxis)) {
         stereo_overlay::set_partner_pip_view(pipView);

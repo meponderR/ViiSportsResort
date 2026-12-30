@@ -1,6 +1,7 @@
 // gx_copy.cpp - Framebuffer Copy Operations
 #include "gx_internal.h"
 
+#include "runtime_config.h"
 #include "settings_overlay.h"
 #include "vr/wsr_vr_scene.h"
 
@@ -249,8 +250,9 @@ static void GX__CopyTex_gx(uint32_t da, uint32_t c, uint32_t srcLeft, uint32_t s
     GXSetTexCopySrc(rawSrcLeft, rawSrcTop, rawSrcWidth, rawSrcHeight);
 }
 extern "C" void GX__CopyTex_800364f0(uint32_t da, uint32_t c) {
-    {
-        // TEMP stand-Mii atlas diagnostic: log each distinct copy shape once.
+    static const bool s_copyLogEnabled = RuntimeConfigFile::DiagnosticsWsrShapeCensus();
+    if (s_copyLogEnabled) {
+        // TEMP stand-Mii atlas diagnostic: log each distinct copy shape once (opt-in via wsr_shape_census).
         static std::mutex s_copyLogMutex;
         static std::set<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> s_seen;
         std::lock_guard<std::mutex> guard(s_copyLogMutex);

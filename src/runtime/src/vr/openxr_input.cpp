@@ -279,10 +279,118 @@ bool Injected(const char* button) {
     return press.frames_left > 0 && press.button == button;
 }
 
+// Debug-only synthetic 6DoF pose offset for unattended headset verification:
+//   adb shell setprop debug.wiicompiled.pose6dof <seq>:<dx>,<dy>,<dz>,<yawDeg>,<pitchDeg>,<rollDeg>[,<rx>,<ry>,<rz>]
+//   adb shell setprop debug.wiicompiled.pose6dof off
+// Additive on head translation (m), head YPR (deg), and optional right-hand translation (m).
+struct SyntheticPose6Dof {
+    long sequence = -1;
+    uint32_t poll_countdown = 0;
+    bool active = false;
+    float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+    float yaw_deg = 0.0f, pitch_deg = 0.0f, roll_deg = 0.0f;
+    float rx = 0.0f, ry = 0.0f, rz = 0.0f;
+    bool has_hand = false;
+};
+
+SyntheticPose6Dof& Synthetic6DofState() {
+    static SyntheticPose6Dof state;
+    return state;
+}
+
+void PollSynthetic6Dof() {
+    SyntheticPose6Dof& st = Synthetic6DofState();
+    if (st.poll_countdown > 0) {
+        --st.poll_countdown;
+        return;
+    }
+    st.poll_countdown = kInjectPollFrames;
+    char value[PROP_VALUE_MAX]{};
+    if (__system_property_get("debug.wiicompiled.pose6dof", value) <= 0 || std::strcmp(value, "off") == 0) {
+        st.active = false;
+        return;
+    }
+    char* end = nullptr;
+    const long seq = std::strtol(value, &end, 10);
+    if (end == value || *end != ':' || seq == st.sequence) {
+        return;
+    }
+    const bool first_read = st.sequence < 0;
+    st.sequence = seq;
+    if (first_read) {
+        return;
+    }
+    float v[9]{};
+    const int parsed = std::sscanf(end + 1, "%f,%f,%f,%f,%f,%f,%f,%f,%f",
+                                   &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8]);
+    if (parsed >= 6) {
+        st.dx = v[0]; st.dy = v[1]; st.dz = v[2];
+        st.yaw_deg = v[3]; st.pitch_deg = v[4]; st.roll_deg = v[5];
+        st.has_hand = parsed >= 9;
+        st.rx = st.has_hand ? v[6] : 0.0f;
+        st.ry = st.has_hand ? v[7] : 0.0f;
+        st.rz = st.has_hand ? v[8] : 0.0f;
+        st.active = true;
+    } else {
+        st.active = false;
+    }
+}
+
+void ApplySynthetic6Dof(DrivingSnapshot& snapshot) noexcept {
+    PollSynthetic6Dof();
+    const SyntheticPose6Dof& st = Synthetic6DofState();
+    if (!st.active) {
+        return;
+    }
+    constexpr float kDegToRad = 0.0174532925f;
+    const float cy = std::cos(st.yaw_deg * kDegToRad), sy = std::sin(st.yaw_deg * kDegToRad);
+    const float cp = std::cos(st.pitch_deg * kDegToRad), sp = std::sin(st.pitch_deg * kDegToRad);
+    const float cr = std::cos(st.roll_deg * kDegToRad), sr = std::sin(st.roll_deg * kDegToRad);
+    // R = Ry(yaw) * Rx(pitch) * Rz(roll)
+    const float rot[9] = {
+        cy * cr + sy * sp * sr,  -cy * sr + sy * sp * cr,  sy * cp,
+        cp * sr,                  cp * cr,                -sp,
+        -sy * cr + cy * sp * sr,  sy * sr + cy * sp * cr,  cy * cp,
+    };
+    auto& h = snapshot.seat_from_head;
+    float next[12]{};
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            next[r * 4 + c] = rot[r * 3 + 0] * h[0 * 4 + c] + rot[r * 3 + 1] * h[1 * 4 + c] + rot[r * 3 + 2] * h[2 * 4 + c];
+        }
+        next[r * 4 + 3] = h[r * 4 + 3];
+    }
+    next[3] += st.dx;
+    next[7] += st.dy;
+    next[11] += st.dz;
+    for (int i = 0; i < 12; ++i) {
+        h[i] = next[i];
+    }
+    snapshot.head_tracked = true;
+    if (st.has_hand) {
+        auto& rh = snapshot.hands[1];
+        rh.seat_from_grip[3] += st.rx;
+        rh.seat_from_grip[7] += st.ry;
+        rh.seat_from_grip[11] += st.rz;
+        rh.tracked = true;
+        rh.grip_valid = true;
+    }
+}
+
+bool FpsLogEnabled() noexcept {
+    static const bool s_fpsLog = [] {
+        char value[PROP_VALUE_MAX]{};
+        return __system_property_get("debug.wiicompiled.fpslog", value) > 0 && value[0] == '1';
+    }();
+    return s_fpsLog;
+}
+
 using ConvertNowToXrTime = XrResult(XRAPI_PTR*)(XrInstance, const struct timespec*, XrTime*);
 #else
 void PollInjection() {}
 bool Injected(const char*) { return false; }
+void ApplySynthetic6Dof(DrivingSnapshot&) noexcept {}
+bool FpsLogEnabled() noexcept { return false; }
 
 #if defined(_WIN32)
 using ConvertNowToXrTime = XrResult(XRAPI_PTR*)(XrInstance, const LARGE_INTEGER*, XrTime*);
@@ -1550,6 +1658,38 @@ void OpenXRInput::UpdateDriving(XrTime display_time, const driving::SeatFrame& s
                     << (state.pinch ? " pinch" : "");
         }
         Log(OpenXRLogLevel::Info, message.str());
+    }
+#endif
+    ApplySynthetic6Dof(snapshot);
+#if defined(__ANDROID__)
+    // Compact 6DoF & dimension telemetry for automated Quest verification (only when fpslog=1 or pose6dof active).
+    if (FpsLogEnabled() || Synthetic6DofState().active) {
+        static XrTime s_last6dofLog = 0;
+        if (s_last6dofLog == 0 || display_time - s_last6dofLog >= 500'000'000) {
+            s_last6dofLog = display_time;
+            const auto& h = snapshot.seat_from_head;
+            const auto& lh = snapshot.hands[0].seat_from_grip;
+            const auto& rh = snapshot.hands[1].seat_from_grip;
+            bool finite = true;
+            for (int i = 0; i < 12; ++i) {
+                finite = finite && driving::IsFinite(h[i]) && driving::IsFinite(lh[i]) && driving::IsFinite(rh[i]);
+            }
+            const float fx = -h[2], fy = -h[6], fz = -h[10];
+            std::ostringstream line;
+            line << std::fixed << std::setprecision(3)
+                 << "[vr-6dof] scene=" << WsrVRCurrentSceneId()
+                 << " upm=" << anchor.units_per_meter
+                 << " head=(" << h[3] << ',' << h[7] << ',' << h[11] << ')'
+                 << " fwd=(" << fx << ',' << fy << ',' << fz << ')'
+                 << " rhand=(" << rh[3] << ',' << rh[7] << ',' << rh[11] << ')'
+                 << " lhand=(" << lh[3] << ',' << lh[7] << ',' << lh[11] << ')'
+                 << " tracked=" << (snapshot.head_tracked ? 1 : 0)
+                 << (snapshot.hands[0].tracked ? 1 : 0)
+                 << (snapshot.hands[1].tracked ? 1 : 0)
+                 << " finite=" << (finite ? 1 : 0)
+                 << " floor_m=" << (snapshot.head_floor_valid ? snapshot.head_floor_height : -1.0f);
+            Log(OpenXRLogLevel::Info, line.str());
+        }
     }
 #endif
     m_driving = snapshot;

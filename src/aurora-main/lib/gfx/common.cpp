@@ -2637,6 +2637,7 @@ struct RenderInvocation {
   bool encodeTextureBakes = true;
   bool encodeResolves = true;
   bool captureDepth = true;
+  bool skipRemoteSplitPasses = false;
   // VR cockpit overlay, drawn inside the scene's pass just before the first
   // virtual-screen draw so the 2D layer's depth cannot hide it (see render_stereo_eye).
   const StereoReplayFrame* cockpitFrame = nullptr;
@@ -2896,6 +2897,18 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
   bool stencilInitialized = false;
   bool rateMappedEyeBegun = false;
   bool watchBegun = false;
+  stereo_replay::SubviewRect nativePlayerRegion{};
+  bool filterRemoteSplitPasses = false;
+  if (invocation.skipRemoteSplitPasses && invocation.localPlayerCount > 1u) {
+    const auto displaySource = stereo_display_source(renderPasses);
+    if (displaySource.region.width > 0 && displaySource.region.height > 0) {
+      nativePlayerRegion = stereo_replay::player_region(
+          {float(displaySource.region.x), float(displaySource.region.y), float(displaySource.region.width),
+           float(displaySource.region.height)},
+          invocation.localPlayerCount, invocation.localPlayerIndex, invocation.splitAxis);
+      filterRemoteSplitPasses = true;
+    }
+  }
   for (u32 i = 0; i < renderPasses.size(); ++i) {
     const auto& passInfo = renderPasses[i];
     if (invocation.replayLastPass >= 0 && i > static_cast<u32>(invocation.replayLastPass)) {
@@ -2915,6 +2928,25 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
       // Nothing after the last replay-feeding resolve is shown or sampled on a headset; the
       // bakes above are all these passes owe the eye replays.
       continue;
+    }
+    // In 2P VR standalone without Partner TV active, the remote player's split-screen EFB passes
+    // (e.g. Table Tennis pass 24..26: ~236 draws + 3 446x456 resolves) feed neither the local eyes
+    // nor any visible window. Skip them cleanly using a <5% overlap guard to tolerate half-pixel
+    // widescreen rounding (e.g. 446 vs 446.5).
+    if (filterRemoteSplitPasses && passInfo.efbTarget && passInfo.resolveTarget && !passInfo.displayCopyResolve &&
+        passInfo.resolveRect.width >= 200 && passInfo.resolveRect.height >= 200) {
+      const float rl = static_cast<float>(passInfo.resolveRect.x);
+      const float rt = static_cast<float>(passInfo.resolveRect.y);
+      const float rw = static_cast<float>(passInfo.resolveRect.width);
+      const float rh = static_cast<float>(passInfo.resolveRect.height);
+      const float ox = std::max(0.f, std::min(rl + rw, nativePlayerRegion.left + nativePlayerRegion.width) -
+                                         std::max(rl, nativePlayerRegion.left));
+      const float oy = std::max(0.f, std::min(rt + rh, nativePlayerRegion.top + nativePlayerRegion.height) -
+                                         std::max(rt, nativePlayerRegion.top));
+      const float overlapArea = ox * oy;
+      if (overlapArea < rw * rh * 0.05f) {
+        continue;
+      }
     }
     const bool hasRenderWork = passInfo.clearColor || passInfo.clearDepth || !passInfo.commands.empty();
     if (i == renderPasses.size() - 1) {
@@ -3065,9 +3097,15 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
         };
         cmd.CopyTextureToTexture(&src, &dst, &size);
       }
-      // TEMP (Golf shadows on Quest): see dump_shadow_copy. Every 1800th 128x128 R8 resolve and the two after it
-      // (the bake and its two blur copies), 6 sets.
-      if (passInfo.resolveFormat == 0x28u && passInfo.resolveRect.height == 128 && passInfo.resolveRect.width <= 256) {
+      // TEMP (Golf shadows on Quest): see dump_shadow_copy. Opt-in via debug.wiicompiled.shadowdump=1
+      // so normal gameplay never pays for periodic GPU->CPU shadow readbacks.
+#if defined(__ANDROID__)
+      static const bool s_shadowDumpEnabled = android_debug::property_int("debug.wiicompiled.shadowdump", 0) == 1;
+#else
+      static const bool s_shadowDumpEnabled = false;
+#endif
+      if (s_shadowDumpEnabled && passInfo.resolveFormat == 0x28u && passInfo.resolveRect.height == 128 &&
+          passInfo.resolveRect.width <= 256) {
         static bool s_seen = false;
         if (!s_seen) {
           s_seen = true;
@@ -3121,15 +3159,19 @@ void seal_frame(SealedFrame& out) noexcept {
 }
 
 void render(SealedFrame& frame, wgpu::CommandEncoder& cmd, int32_t interpolatedFrame, bool finalize,
-            int32_t nativeRenderLastPass) {
+            int32_t nativeRenderLastPass, bool skipRemoteSplitPasses) {
   render_impl(frame.data().passes, cmd,
               RenderInvocation{
                   .interpolatedFrame = interpolatedFrame,
+                  .localPlayerCount = frame.data().localPlayerCount,
+                  .localPlayerIndex = frame.data().localPlayerIndex,
+                  .splitAxis = frame.data().splitAxis,
                   .renderLastPass = nativeRenderLastPass,
                   .finalize = finalize,
                   .encodeTextureBakes = interpolatedFrame < 0,
                   .debugFrame = &frame.data().debug,
                   .depthMapping = &frame.data().depthMapping,
+                  .skipRemoteSplitPasses = skipRemoteSplitPasses,
               });
 }
 

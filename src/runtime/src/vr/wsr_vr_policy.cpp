@@ -1553,11 +1553,11 @@ void WsrVRObserveProjection(bool perspective, float vpLeft, float vpTop, float v
             return;
         }
     }
-    // TEMP (Golf jitter, scene 14): every perspective pass of one guest frame every 5 s
-    // (viewport, active G3D camera slot and its position), capped at 240 lines.
+    // TEMP (Golf jitter, scene 14): opt-in via [diagnostics] wsr_shape_census = true.
+    static const bool s_passLogEnabled = RuntimeConfigFile::DiagnosticsWsrShapeCensus();
     bool golfPassLog = false;
     uint64_t golfPassFrame = 0;
-    {
+    if (s_passLogEnabled) {
         static uint32_t s_golfPassLines = 0;
         // (Also Table Tennis, scene 11, every 60 frames: which cameras draw the black "VS" intro.)
         const int32_t passScene = g_wsrSceneId.load(std::memory_order_acquire);
