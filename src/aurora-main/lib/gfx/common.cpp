@@ -3962,7 +3962,7 @@ void render(wgpu::CommandEncoder& cmd, int32_t interpolatedFrame, bool finalize)
 // --- Per-pass GPU timing (see common.hpp) -------------------------------------------------------
 namespace {
 constexpr uint32_t kGpuTimingSlots = 4;
-constexpr uint32_t kGpuTimingPairs = 62;
+constexpr uint32_t kGpuTimingPairs = 128;
 constexpr uint32_t kGpuTimingQueries = 2 * kGpuTimingPairs;
 
 struct GpuTimingSlot {

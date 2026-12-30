@@ -12,7 +12,7 @@ static void Require(bool condition) {
 }
 
 int main() {
-    for (uint32_t target : {0u, 1u, 72u, 90u, 120u}) {
+    for (uint32_t target : {0u, 1u, 72u, 80u, 90u, 120u}) {
         std::istringstream input("[vr]\nframe_interpolation_fps = " + std::to_string(target) + "\n");
         const auto config = RuntimeConfigFile::ParseConfig(input);
         Require(config.vrFrameInterpolationFps == target);
@@ -23,8 +23,8 @@ int main() {
     Require(RuntimeConfigFile::ParseConfig(explicitOff).vrFrameInterpolationFps == 0);
     std::istringstream missing("[vr]\n");
     Require(!RuntimeConfigFile::ParseConfig(missing).vrFrameInterpolationFps.has_value());
-    for (uint32_t headset : {72u, 90u, 120u}) {
-        for (uint32_t target : {1u, 72u, 90u, 120u}) {
+    for (uint32_t headset : {72u, 80u, 90u, 120u}) {
+        for (uint32_t target : {1u, 72u, 80u, 90u, 120u}) {
             FrameInterpolationPacing pacing;
             uint32_t rendered = 0;
             // Ten seconds on the actual display grid, including noninteger ratios.
@@ -45,6 +45,7 @@ int main() {
     Require(pacing.ShouldRender(1'000'000, 120)); // New session clock.
     pacing.Reset();
     Require(pacing.ShouldRender(1'000'001, 120));
+    Require(mkw::vr::NormalizeFrameInterpolationFps(80) == 80);
     Require(mkw::vr::NormalizeFrameInterpolationFps(90) == 90);
     Require(mkw::vr::NormalizeFrameInterpolationFps(1) == 1);
     Require(mkw::vr::NormalizeFrameInterpolationFps(60) == 0);

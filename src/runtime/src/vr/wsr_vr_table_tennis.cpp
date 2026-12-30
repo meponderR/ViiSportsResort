@@ -434,6 +434,19 @@ inline bool PngNet2pActive() noexcept {
     return mkw::netplay::IsNetplayEnabled() && mkw::netplay::PlayerCount() >= 2u;
 }
 
+// Canonical WS2_png_racket model-from-controller transform measured from live Quest gameplay
+// (`png racket cal locked`). Used for a remote VR player's paddle on a non-VR peer whose local
+// rig never runs calibration, so hit-test normal and rendered paddle match across VR <-> non-VR.
+inline constexpr Mtx34 kPngCanonicalCalRel{
+    0.0f, -1.0f, 0.0f, 0.0f,
+    1.0f,  0.0f, 0.0f, 0.0f,
+    0.0f,  0.0f, 1.0f, -2.40f,
+};
+
+inline uint64_t PngActiveFrame() noexcept {
+    return PngNet2pActive() ? static_cast<uint64_t>(mkw::netplay::CurrentFrame()) : g_policy.guest_frame_counter;
+}
+
 // The player's frame of 0x8045EAA8: x and z negated when player+0x28 != 0 (its own inverse).
 detail::Vec3 PngMirror(bool mirror, detail::Vec3 v) noexcept {
     if (mirror) {
@@ -580,8 +593,8 @@ void PngObservePosture(uint32_t scnMdlAddr, uint32_t resMdl, uint32_t parentMtxA
                 if (PngNet2pActive() && pr.hasOppPaddleWorld) {
                     writeOppPaddle = true;
                     oppWorld = pr.oppPaddleWorld;
-                    oppCal = pr.calRel;
-                    oppCalLocked = pr.calLocked;
+                    oppCal = pr.calLocked ? pr.calRel : kPngCanonicalCalRel;
+                    oppCalLocked = true;
                 } else {
                     return;  // the opponent's racket (CPU in 1P: untouched)
                 }
@@ -780,7 +793,7 @@ void WsrVRPngRacketPoseUpdated(uint32_t ctl) noexcept {
                 return;
             }
             isOppCtl = true;
-            frame = g_policy.guest_frame_counter;
+            frame = PngActiveFrame();
         } else {
         if (ctl == pr.racketCtl) {
             PngGuideCheckTick();  // once per guest frame: where a guided shot really bounces
@@ -794,7 +807,7 @@ void WsrVRPngRacketPoseUpdated(uint32_t ctl) noexcept {
             std::fprintf(stderr, "[wsr-vr] png racket ctl=0x%08X player=0x%08X mirror=%d pos=(%.2f,%.2f,%.2f) swing=%u\n", ctl,
                          player, mirror ? 1 : 0, gp.x, gp.y, gp.z, Memory::Read32(ctl + 0x190u));
         }
-        frame = g_policy.guest_frame_counter;
+        frame = PngActiveFrame();
         pr.gameCtlWorld = game;
         pr.gameCtlFrame = frame;
         pr.hasGameCtl = true;
@@ -865,6 +878,9 @@ void WsrVRPngRacketPoseUpdated(uint32_t ctl) noexcept {
             pr.oppOverrideFrame = frame;
             pr.oppPaddleWorld = remoteWorld;
             pr.hasOppPaddleWorld = true;
+            if (detail::IsFiniteFloat(&remoteNet.upm) && remoteNet.upm > 0.1f) {
+                pr.oppUpm = remoteNet.upm;
+            }
             if ((remoteNet.vr_sport_flags & mkw::netplay::kSportFlagHasHitFace) != 0 &&
                 detail::IsFiniteFloat(&remoteNet.hit_face_n[0]) &&
                 detail::IsFiniteFloat(&remoteNet.hit_face_n[1]) &&
@@ -1026,7 +1042,7 @@ int WsrVRPngRacketBallTest(uint32_t ctl, uint32_t prevBall, uint32_t curBall, ui
     {
         std::lock_guard<std::mutex> lock(g_policy_mutex);
         const auto& pr = g_png;
-        const uint64_t nowFrame = g_policy.guest_frame_counter;
+        const uint64_t nowFrame = PngActiveFrame();
         const bool localFresh = ctl != 0u && ctl == pr.racketCtl && pr.ctlOverrideFrame != 0u &&
                                 nowFrame - pr.ctlOverrideFrame <= 1u;
         // Netplay 2P: the remote human's replicated controller answers its ball test the same way.
@@ -1037,14 +1053,15 @@ int WsrVRPngRacketBallTest(uint32_t ctl, uint32_t prevBall, uint32_t curBall, ui
                 ++g_png.staleLogs;
                 std::fprintf(stderr, "[wsr-vr] png paddle test -> game's own (paddle not written: last f=%llu now f=%llu)\n",
                              static_cast<unsigned long long>(pr.ctlOverrideFrame),
-                             static_cast<unsigned long long>(g_policy.guest_frame_counter));
+                             static_cast<unsigned long long>(nowFrame));
             }
             return -1;
         }
         isOppCtl = oppFresh && !localFresh;
-        upm = pr.upm;
+        upm = (isOppCtl && pr.oppUpm > 0.1f) ? pr.oppUpm : pr.upm;
         // The face normal is model X; in the controller's frame that is calRel's first column.
-        const Mtx34 rr = PngUnitRotation(pr.calRel);
+        // Fall back to the canonical racket model transform on non-VR peers that never calibrate.
+        const Mtx34 rr = PngUnitRotation(pr.calLocked ? pr.calRel : kPngCanonicalCalRel);
         faceN = {rr[0], rr[4], rr[8]};
         frame = nowFrame;
     }
@@ -1573,10 +1590,12 @@ void WsrVRPngPlayerHit(uint32_t player, uint32_t ball, uint32_t vel, uint32_t sp
         ctl = g_png.racketCtl;
         oppCtl = g_png.oppRacketCtl;
     }
-    if (ctl != 0u && Memory::Contains(ctl, 0x200u) && g_pngFirstPerson.load(std::memory_order_acquire) &&
-        Memory::Contains(player, 0x90u)) {
+    const bool net2p = PngNet2pActive();
+    const bool localFp = g_pngFirstPerson.load(std::memory_order_acquire);
+    if (Memory::Contains(player, 0x90u) && (localFp || net2p)) {
         bool guided = false;
-        if (Memory::Read32(ctl + 8u) == player) {
+        const uint64_t nowFrame = PngActiveFrame();
+        if (localFp && ctl != 0u && Memory::Contains(ctl, 0x200u) && Memory::Read32(ctl + 8u) == player) {
             // player +0x18 == 0: the serve path 0x80469FFC (the ball must bounce on our half first).
             detail::Vec3 face{};
             bool haveFace = false;
@@ -1585,7 +1604,7 @@ void WsrVRPngPlayerHit(uint32_t player, uint32_t ball, uint32_t vel, uint32_t sp
                 std::lock_guard<std::mutex> lock(g_policy_mutex);
                 // Taken in the hit test of this or the previous guest frame; only for swing shots (a still-paddle
                 // block keeps the game's own bounce off the face).
-                haveFace = g_png.hitFaceFrame != 0u && g_policy.guest_frame_counter - g_png.hitFaceFrame <= 1u &&
+                haveFace = g_png.hitFaceFrame != 0u && nowFrame - g_png.hitFaceFrame <= 1u &&
                            g_png.hitFaceSwing;
                 face = g_png.hitFaceN;
                 paddleMps = g_png.hitSpeedMps;
@@ -1594,19 +1613,17 @@ void WsrVRPngPlayerHit(uint32_t player, uint32_t ball, uint32_t vel, uint32_t sp
             const detail::Vec3 faceW = PngMirror(mirrorMe, face);
             guided = PngGuideShot(ball, vel, spin, Memory::Read32(player + 0x18u) == 0u, false, 0.0f, 0.0f,
                                   haveFace ? &faceW : nullptr, paddleMps);
-        } else if (PngNet2pActive() && oppCtl != 0u && Memory::Contains(oppCtl, 0x200u) &&
+        } else if (net2p && oppCtl != 0u && Memory::Contains(oppCtl, 0x200u) &&
                    Memory::Read32(oppCtl + 8u) == player) {
-            // Netplay 2P remote human: bypass the cpu=true aimed-at-local-paddle branch below and
-            // guide from the remote player's own contact face/speed (mirrored by this player's
-            // +0x28 flag), exactly as the local branch guides ours; hitCtl +0x204 is cleared by
-            // the shared code after this if-chain.
+            // Netplay 2P remote human: runs on BOTH VR and non-VR peers so a VR opponent's hit gets
+            // the exact same shot guidance and hitCtl +0x204 clear on every instance.
             detail::Vec3 face{};
             bool haveFace = false;
             float paddleMps = -1.0f;
             {
                 std::lock_guard<std::mutex> lock(g_policy_mutex);
-                haveFace = g_png.oppHitFaceFrame != 0u &&
-                           g_policy.guest_frame_counter - g_png.oppHitFaceFrame <= 1u && g_png.oppHitFaceSwing;
+                haveFace = g_png.oppHitFaceFrame != 0u && nowFrame - g_png.oppHitFaceFrame <= 1u &&
+                           g_png.oppHitFaceSwing;
                 face = g_png.oppHitFaceN;
                 paddleMps = g_png.oppHitSpeedMps;
             }
@@ -1614,7 +1631,7 @@ void WsrVRPngPlayerHit(uint32_t player, uint32_t ball, uint32_t vel, uint32_t sp
             const detail::Vec3 faceW = PngMirror(mirrorMe, face);
             guided = PngGuideShot(ball, vel, spin, Memory::Read32(player + 0x18u) == 0u, false, 0.0f, 0.0f,
                                   haveFace ? &faceW : nullptr, paddleMps);
-        } else if (Memory::Read32(player + 0x18u) != 0u) {
+        } else if (localFp && ctl != 0u && Memory::Contains(ctl, 0x200u) && Memory::Read32(player + 0x18u) != 0u) {
             // The opponent's return: aimed at the player's paddle (ctl +0xFC, the player's frame; x and z
             // negated when the player's +0x28 is set, as 0x8045EAA8).
             const uint32_t me = Memory::Read32(ctl + 8u);

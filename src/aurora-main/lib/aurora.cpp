@@ -2902,7 +2902,7 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx, u
 // without the renderer GPU mutex while the producer records the next frame.
 // TEMP (Quest Golf performance, 2026-12-18): CPU ms of each encode step, logged every 300 frames.
 namespace encode_steps {
-enum Step { Native, Watch, Eyes, Composite, Snapshot, Sink, Submit, Count };
+enum Step { Native, Watch, Eyes, Composite, Snapshot, Sink, Finish, Submit, Count };
 inline std::array<uint64_t, Count> g_ns{};
 inline uint32_t g_frames = 0;
 inline std::chrono::steady_clock::time_point g_mark;
@@ -2916,9 +2916,9 @@ inline void frame_done() {
   if (++g_frames < 300u) return;
   const double k = 1e-6 / g_frames;
   Log.info("[encode-steps] ms/frame native={:.2f} watch={:.2f} eyes={:.2f} composite={:.2f} snapshot={:.2f} "
-           "sink={:.2f} finish+submit={:.2f}",
+           "sink={:.2f} finish={:.2f} submit={:.2f}",
            g_ns[Native] * k, g_ns[Watch] * k, g_ns[Eyes] * k, g_ns[Composite] * k, g_ns[Snapshot] * k, g_ns[Sink] * k,
-           g_ns[Submit] * k);
+           g_ns[Finish] * k, g_ns[Submit] * k);
   g_ns = {};
   g_frames = 0;
 }
@@ -2974,8 +2974,10 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
       .label = "Presentation slot command buffer",
   };
   const auto submitEncodedSlot = [&](wgpu::CommandEncoder& target, const PendingStereoSink* stereoSubmission = nullptr,
-                                     bool releaseMetalFXOutput = true) {
+                                     bool releaseMetalFXOutput = true, bool measureSteps = false) {
+    if (measureSteps) encode_steps::mark();
     const auto buffer = target.Finish(&cmdBufDescriptor);
+    if (measureSteps) encode_steps::add(encode_steps::Finish);
     {
       std::lock_guard submitLock(g_queueSubmitMutex);
       g_queue.Submit(1, &buffer);
@@ -2990,6 +2992,7 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
         g_metalfxPendingOutput = nullptr;
       }
     }
+    if (measureSteps) encode_steps::add(encode_steps::Submit);
   };
 
   // Ahead of every other ImGui pass of this frame: the ImGui backend keeps one projection uniform,
@@ -3204,7 +3207,7 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   });
   encode_steps::add(encode_steps::Sink);
   gfx::gpu_timing_end_frame(encoder);
-  submitEncodedSlot(encoder, pendingStereoSink ? &*pendingStereoSink : nullptr);
+  submitEncodedSlot(encoder, pendingStereoSink ? &*pendingStereoSink : nullptr, true, true);
   gfx::gpu_timing_after_submit();
   encode_steps::add(encode_steps::Submit);
   if (immersiveReplay) {

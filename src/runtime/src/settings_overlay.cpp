@@ -181,8 +181,8 @@ std::atomic<bool> g_firstPersonToggleRequested{false};
 // Per physical gamepad; the VR controllers keep theirs on the XR side.
 std::unordered_map<SDL_JoystickID, mkw::vr::ClickToggle> g_gamepadFirstPersonClicks;
 bool g_vrObjectCulling = RuntimeConfigFile::VrObjectCulling();
-constexpr std::array<uint32_t, 5> kVrInterpolationFps{0, 1, 72, 90, 120};
-constexpr std::array<const char*, 5> kVrInterpolationLabels{"Off", "Auto", "72", "90", "120"};
+constexpr std::array<uint32_t, 6> kVrInterpolationFps{0, 1, 72, 80, 90, 120};
+constexpr std::array<const char*, 6> kVrInterpolationLabels{"Off", "Auto", "72", "80", "90", "120"};
 int VrFrameInterpolationModeFromConfig() {
     const auto value = RuntimeConfigFile::VrFrameInterpolationFps();
     return static_cast<int>(std::find(kVrInterpolationFps.begin(), kVrInterpolationFps.end(), value) -
@@ -1955,7 +1955,7 @@ void DrawVrSettings() {
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
-            "Auto matches the headset refresh rate. 72, 90 and 120 cap the scene rendering rate; "
+            "Auto matches the headset refresh rate. 72, 80, 90 and 120 cap the scene rendering rate; "
             "set the headset's refresh rate in Virtual Desktop or your VR runtime. "
             "The game stays at 60 Hz. Adds one game frame of scene latency; head tracking stays current. "
             "Needs GPU headroom and may show interpolation artifacts. Applies immediately.");

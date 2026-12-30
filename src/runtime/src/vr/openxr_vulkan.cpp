@@ -1632,7 +1632,15 @@ private:
         uint32_t signal_count = 0;
         constexpr VkImageSubresourceRange kColorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
-        for (uint32_t n = 0; n < copy.Count(); ++n) {
+        std::array<VkImageMemoryBarrier, kMaxCopies> acquire_barriers{};
+        std::array<VkImageMemoryBarrier, kMaxCopies * 2> pre_barriers{};
+        std::array<VkImageMemoryBarrier, kMaxCopies * 2> post_barriers{};
+        std::array<VkImageMemoryBarrier, kMaxCopies> release_barriers{};
+        uint32_t pre_count = 0;
+        uint32_t post_count = 0;
+        const uint32_t copy_count = copy.Count();
+
+        for (uint32_t n = 0; n < copy_count; ++n) {
             EyeSlot& slot = CopySlotLocked(copy, n);
             AuroraVulkanStereoRelease& release = releases[n];
 
@@ -1674,6 +1682,8 @@ private:
             acquire.dstQueueFamilyIndex = queue_family_;
             acquire.image = slot.image;
             acquire.subresourceRange = kColorRange;
+            acquire_barriers[n] = acquire;
+
             VkImageMemoryBarrier to_source = acquire;
             to_source.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             to_source.oldLayout = released;
@@ -1689,20 +1699,8 @@ private:
             to_destination.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             to_destination.image = copy.swapchain_images[n];
             to_destination.subresourceRange = kColorRange;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
-                                 nullptr, 0, nullptr, 1, &acquire);
-            const std::array pre{to_source, to_destination};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
-                                 static_cast<uint32_t>(pre.size()), pre.data());
-
-            VkImageCopy region{};
-            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.extent = {std::min(slot.width, copy.swapchain_extents[n].width),
-                             std::min(slot.height, copy.swapchain_extents[n].height), 1};
-            vkCmdCopyImage(cmd, slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy.swapchain_images[n],
-                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            pre_barriers[pre_count++] = to_source;
+            pre_barriers[pre_count++] = to_destination;
 
             // Back to the layout the compositor expects, and hand the shared
             // buffer back to Dawn in GENERAL without a transition inside the
@@ -1717,10 +1715,9 @@ private:
             to_general.dstAccessMask = 0;
             to_general.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             to_general.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            const std::array post{to_attachment, to_general};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
-                                 0, nullptr, 0, nullptr, static_cast<uint32_t>(post.size()), post.data());
+            post_barriers[post_count++] = to_attachment;
+            post_barriers[post_count++] = to_general;
+
             VkImageMemoryBarrier release_barrier = acquire;
             release_barrier.srcAccessMask = 0;
             release_barrier.dstAccessMask = 0;
@@ -1728,10 +1725,32 @@ private:
             release_barrier.newLayout = VK_IMAGE_LAYOUT_GENERAL;
             release_barrier.srcQueueFamilyIndex = queue_family_;
             release_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
-                                 nullptr, 0, nullptr, 1, &release_barrier);
+            release_barriers[n] = release_barrier;
             slot.layout = VK_IMAGE_LAYOUT_GENERAL;
             signals[signal_count++] = slot.signal_semaphore;
+        }
+        // Batch all per-eye/panel barriers into 4 pipeline barriers instead of 4 * copy_count.
+        if (copy_count > 0) {
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, copy_count, acquire_barriers.data());
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, pre_count,
+                                 pre_barriers.data());
+            for (uint32_t n = 0; n < copy_count; ++n) {
+                EyeSlot& slot = CopySlotLocked(copy, n);
+                VkImageCopy region{};
+                region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                region.extent = {std::min(slot.width, copy.swapchain_extents[n].width),
+                                 std::min(slot.height, copy.swapchain_extents[n].height), 1};
+                vkCmdCopyImage(cmd, slot.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, copy.swapchain_images[n],
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            }
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                                 0, nullptr, 0, nullptr, post_count, post_barriers.data());
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                                 nullptr, 0, nullptr, copy_count, release_barriers.data());
         }
         const VkResult ended = vkEndCommandBuffer(cmd);
         if (ended != VK_SUCCESS) {

@@ -2798,8 +2798,15 @@ void AdvanceDeterministicFrame() {
         // Join it before sampling so the hash does not race an in-flight audio frame.
         // (GPU/frame-worker writes can still race the scan, so an occasional DESYNC log on
         // an otherwise healthy session is diagnostic noise, not a gameplay divergence.)
+        const auto t0 = Clock::now();
         AxDspHle::JoinMixWorker();
+        const auto t1 = Clock::now();
         const uint64_t hash = ComputeMem1Hash();
+        const auto t2 = Clock::now();
+        const double joinMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double hashMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        std::fprintf(stderr, "[netplay] desync-hash frame=%u join_ms=%.2f hash_ms=%.2f total_ms=%.2f\n",
+                     frame, joinMs, hashMs, joinMs + hashMs);
         DumpMem1ChunkHashes(frame);
         if (role != Role::Off) {
             RecordLocalHash(frame, hash);

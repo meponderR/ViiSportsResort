@@ -102,6 +102,7 @@ struct PngRig {
     uint64_t oppOverrideFrame = 0u;
     Mtx34 oppPaddleWorld{};
     bool hasOppPaddleWorld = false;
+    float oppUpm = 0.0f;
     detail::Vec3 oppHitFaceN{0.0f, 0.0f, 0.0f};
     uint64_t oppHitFaceFrame = 0u;
     bool oppHitFaceSwing = false;

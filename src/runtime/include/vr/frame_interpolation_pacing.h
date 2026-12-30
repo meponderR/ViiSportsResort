@@ -6,7 +6,7 @@
 
 namespace mkw::vr {
 inline uint32_t NormalizeFrameInterpolationFps(uint32_t value) noexcept {
-    return value == 1 || value == 72 || value == 90 || value == 120 ? value : 0;
+    return value == 1 || value == 72 || value == 80 || value == 90 || value == 120 ? value : 0;
 }
 
 // A render-rate ceiling on the compositor's own display-time grid. Auto (1)
