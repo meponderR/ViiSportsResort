@@ -504,6 +504,9 @@ void WsrVRObserveSceneCreate(int32_t id) noexcept {
     std::fprintf(stderr, "[wsr-vr] createScene id=%d\n", id);
     const int32_t prev = g_wsrSceneId.load(std::memory_order_acquire);
     if (prev != id) {
+        PngTelemetryReset();
+    }
+    if (prev != id) {
         std::fprintf(stderr, "[wsr-vr] scene %d -> %s\n", id,
                      IsSceneImmersiveAllowed(id) ? "immersive" : "virtual-screen");
     }
@@ -712,6 +715,10 @@ bool WsrReplaySkipEnding(CpuContext* ctx, uint32_t ref, uint32_t camFloatSda2, c
 }  // namespace
 
 extern "C" void WsrPngReplay_804802e8(CpuContext* ctx) {
+    if (mkw::vr::WsrVRCurrentSceneId() == 11 && ctx->gpr[13] != 0u) {
+        const uint32_t replayRef = Memory::Read32(ctx->gpr[13] - 0x2988u);
+        mkw::vr::PngTelemetryReplay(replayRef);
+    }
     if (mkw::vr::WsrVRCurrentSceneId() == 11 && mkw::vr::MkwVRPolicySessionActive()) {
         const CpuContext saved = *ctx;
         const uint32_t self = ctx->gpr[3];

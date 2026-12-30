@@ -19,6 +19,7 @@
 #include "vr/wsr_vr_scene.h"
 #include "vr/mkw_vr_first_person.h"
 #include "vr/mkw_vr_policy.h"
+#include "vr/wsr_vr_table_tennis.h"
 
 #include "guest_function_imports.h"
 #include "gx_thread.h"
@@ -1561,6 +1562,43 @@ extern "C" void WsrPngRacketBallTest_80466420(CpuContext* ctx) {
     ctx->gpr[3] = static_cast<uint32_t>(result);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x80466420, WsrPngRacketBallTest_80466420, "WsrPngRacketBallTest_80466420");
+
+// Table Tennis match-sequence steps (PTMF table 0x806DB6D8; refined in NOTES). Debug-only flow telemetry for the
+// CLI netplay harness (debug.wiicompiled.pngflow=1 / WII_PNGFLOW=1): log each state entry and write png_state.txt
+// (the replay step 0x804802E8 has its own wrapper in wsr_vr_policy.cpp, which also counts points).
+static uint32_t PngFlowRef(const CpuContext* ctx) {
+    return (ctx->gpr[13] != 0u) ? Memory::Read32(ctx->gpr[13] - 0x2988u) : 0u;
+}
+extern "C" void WsrPngFlow_8047fa8c(CpuContext* ctx) {
+    mkw::vr::PngTelemetryFlow(0x8047FA8Cu, "init", ctx->gpr[3], PngFlowRef(ctx));
+    MKW_GUEST_FUNC(8047FA8C)(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8047FA8C, WsrPngFlow_8047fa8c, "WsrPngFlow_8047fa8c");
+extern "C" void WsrPngFlow_80480674(CpuContext* ctx) {
+    mkw::vr::PngTelemetryFlow(0x80480674u, "serve", ctx->gpr[3], PngFlowRef(ctx));
+    MKW_GUEST_FUNC(80480674)(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80480674, WsrPngFlow_80480674, "WsrPngFlow_80480674");
+extern "C" void WsrPngFlow_80480934(CpuContext* ctx) {
+    mkw::vr::PngTelemetryFlow(0x80480934u, "end", ctx->gpr[3], PngFlowRef(ctx));
+    MKW_GUEST_FUNC(80480934)(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80480934, WsrPngFlow_80480934, "WsrPngFlow_80480934");
+extern "C" void WsrPngFlow_804809b8(CpuContext* ctx) {
+    mkw::vr::PngTelemetryFlow(0x804809B8u, "rally", ctx->gpr[3], PngFlowRef(ctx));
+    MKW_GUEST_FUNC(804809B8)(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x804809B8, WsrPngFlow_804809b8, "WsrPngFlow_804809b8");
+extern "C" void WsrPngFlow_80480d08(CpuContext* ctx) {
+    mkw::vr::PngTelemetryFlow(0x80480D08u, "point", ctx->gpr[3], PngFlowRef(ctx));
+    MKW_GUEST_FUNC(80480D08)(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x80480D08, WsrPngFlow_80480d08, "WsrPngFlow_80480d08");
+extern "C" void WsrPngFlow_8048104c(CpuContext* ctx) {
+    mkw::vr::PngTelemetryFlow(0x8048104Cu, "result", ctx->gpr[3], PngFlowRef(ctx));
+    MKW_GUEST_FUNC(8048104C)(ctx);
+}
+REGISTER_NATIVE_FUNCTION_AS(0x8048104C, WsrPngFlow_8048104c, "WsrPngFlow_8048104c");
 
 extern "C" void WsrScnObjGatherAdd_8018e6d0(CpuContext* ctx) {
     const uint32_t obj = ctx->gpr[4];

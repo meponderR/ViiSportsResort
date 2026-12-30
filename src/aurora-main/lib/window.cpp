@@ -604,6 +604,23 @@ void destroy_window() {
 
 void show_window() {
   if (g_window != nullptr) {
+#if defined(_WIN32)
+    static const bool headless = [] {
+      const char* v = std::getenv("RESORT_HEADLESS");
+      return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (headless) {
+      if (HWND hwnd = static_cast<HWND>(
+              SDL_GetPointerProperty(SDL_GetWindowProperties(g_window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr))) {
+        const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED);
+        SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        return;
+      }
+    }
+#endif
     TRY_WARN(SDL_ShowWindow(g_window), "Failed to show window: {}", SDL_GetError());
   }
 }

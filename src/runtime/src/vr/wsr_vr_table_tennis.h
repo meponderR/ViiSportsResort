@@ -116,4 +116,11 @@ void PingPongPostureCensus(uint32_t scnMdlAddr, uint32_t resMdl) noexcept;
 void PngObservePosture(uint32_t scnMdlAddr, uint32_t resMdl, uint32_t parentMtxAddr) noexcept;
 bool PngVsCardRecent() noexcept;  // the "VS" card was drawn in the last half second
 
+// Debug-only game-flow telemetry for the CLI netplay test harness. Enabled with
+// `debug.wiicompiled.pngflow=1` on Android or `WII_PNGFLOW=1` on desktop; writes
+// <user data>/png_state.txt on flow/replay events and logs `[wsr-vr] pngflow ...`.
+void PngTelemetryReset() noexcept;
+void PngTelemetryFlow(uint32_t stateAddr, const char* tag, uint32_t self, uint32_t ref) noexcept;
+void PngTelemetryReplay(uint32_t ref) noexcept;
+
 }  // namespace mkw::vr

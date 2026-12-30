@@ -29,6 +29,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <unordered_map>
 
 #include "guest_interrupt_context.h"
@@ -393,7 +396,130 @@ struct HostInput {
     int vpX = 0, vpY = 0, vpW = 1, vpH = 1;
 };
 
+// CLI automation hook for the desktop player (no window focus involved): when RESORT_SYNTH_INPUT names a readable
+// text file, its key=value tokens replace the keyboard/mouse state so a test runner can drive menus, pointers and
+// gestures independently of which window has OS focus. Rewrite the file to change the state; an empty file, a
+// missing file or `active=0` falls back to the normal SDL input.
+//   hold=a+b          buttons: a b 1 2 plus minus home up down left right (or a numeric mask, 0x..)
+//   mouse=0.5,-0.25   IR pointer, -1..1 (+y down), the same units as the mouse pointer
+//   stick=0,0         Nunchuk stick, -1..1 (+y up)
+//   swing=1,0         quick MotionPlus swings: yaw direction (J/L) and pitch direction (K/I), each -1..1
+//   tilt=0 shake=0 recenter=0 wheel=0
+bool ReadSynthHostFile(HostInput& out) {
+    static const std::string path = [] {
+        const char* env = std::getenv("RESORT_SYNTH_INPUT");
+        return env != nullptr ? std::string(env) : std::string();
+    }();
+    if (path.empty()) return false;
+    static HostInput s_latched{};
+    static bool s_hasLatched = false;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        if (s_hasLatched) {
+            out = s_latched;
+            return true;
+        }
+        return false;
+    }
+    const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    HostInput in;
+    in.focused = true;
+    bool active = false;
+    bool explicitOff = false;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n' || text[i] == ';')) ++i;
+        std::size_t j = i;
+        while (j < text.size() && text[j] != ' ' && text[j] != '\t' && text[j] != '\r' && text[j] != '\n' && text[j] != ';') ++j;
+        if (j == i) break;
+        const std::string token = text.substr(i, j - i);
+        i = j;
+        const std::size_t eq = token.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = token.substr(0, eq);
+        const std::string value = token.substr(eq + 1);
+        if (key == "active") {
+            if (value == "0" || value == "false") {
+                explicitOff = true;
+                s_hasLatched = false;
+                return false;
+            }
+            active = true;
+        } else if (key == "hold") {
+            active = true;
+            in.hold = 0;
+            std::size_t p = 0;
+            while (p <= value.size()) {
+                std::size_t q = value.find('+', p);
+                if (q == std::string::npos) q = value.size();
+                const std::string name = value.substr(p, q - p);
+                uint32_t bit = 0;
+                if (name == "a") bit = kBtnA;
+                else if (name == "b") bit = kBtnB;
+                else if (name == "1") bit = kBtn1;
+                else if (name == "2") bit = kBtn2;
+                else if (name == "plus" || name == "+") bit = kBtnPlus;
+                else if (name == "minus" || name == "-") bit = kBtnMinus;
+                else if (name == "home") bit = kBtnHome;
+                else if (name == "up") bit = kBtnUp;
+                else if (name == "down") bit = kBtnDown;
+                else if (name == "left") bit = kBtnLeft;
+                else if (name == "right") bit = kBtnRight;
+                else if (!name.empty()) bit = static_cast<uint32_t>(std::strtoul(name.c_str(), nullptr, 0));
+                in.hold |= bit;
+                if (q == value.size()) break;
+                p = q + 1;
+            }
+        } else if (key == "mouse") {
+            double x = 0.0, y = 0.0;
+            if (std::sscanf(value.c_str(), "%lf,%lf", &x, &y) == 2) {
+                active = true;
+                in.mouseX = std::clamp(x, -1.0, 1.0);
+                in.mouseY = std::clamp(y, -1.0, 1.0);
+            }
+        } else if (key == "stick") {
+            double x = 0.0, y = 0.0;
+            if (std::sscanf(value.c_str(), "%lf,%lf", &x, &y) == 2) {
+                active = true;
+                in.stickX = std::clamp(x, -1.0, 1.0);
+                in.stickY = std::clamp(y, -1.0, 1.0);
+            }
+        } else if (key == "swing") {
+            int yaw = 0, pitch = 0;
+            if (std::sscanf(value.c_str(), "%d,%d", &yaw, &pitch) == 2) {
+                active = true;
+                in.swingYawDir = std::clamp(yaw, -1, 1);
+                in.swingPitchDir = std::clamp(pitch, -1, 1);
+            }
+        } else if (key == "tilt" || key == "shake" || key == "recenter") {
+            active = true;
+            const bool on = std::atoi(value.c_str()) != 0;
+            if (key == "tilt") in.tilt = on;
+            else if (key == "shake") in.shake = on;
+            else in.recenter = on;
+        } else if (key == "wheel") {
+            active = true;
+            in.wheelSteps = std::atof(value.c_str());
+        }
+    }
+    if (!active) {
+        if (!explicitOff && s_hasLatched) {
+            out = s_latched;
+            return true;
+        }
+        return false;
+    }
+    s_latched = in;
+    s_hasLatched = true;
+    out = in;
+    return true;
+}
+
 HostInput ReadHost() {
+    {
+        HostInput synth;
+        if (ReadSynthHostFile(synth)) return synth;
+    }
     HostInput in;
     in.window = SDL_GetKeyboardFocus();
     if (!in.window) in.window = SDL_GetMouseFocus();  // 2-window netplay: hover-point before click

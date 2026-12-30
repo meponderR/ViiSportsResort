@@ -26,12 +26,98 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <mutex>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 namespace mkw::vr {
 
 PngRig g_png;
+
+// --- debug game-flow telemetry for the CLI netplay harness (see wsr_vr_table_tennis.h) ---
+namespace {
+std::atomic<uint32_t> g_pngflowPoints{0};
+std::atomic<uint32_t> g_pngflowSeq{0};
+std::atomic<uint32_t> g_pngflowLastState{0};
+const std::chrono::steady_clock::time_point g_pngflowStart = std::chrono::steady_clock::now();
+
+bool PngTelemetryOn() noexcept {
+#if defined(__ANDROID__)
+    char value[PROP_VALUE_MAX]{};
+    return __system_property_get("debug.wiicompiled.pngflow", value) > 0 && value[0] == '1';
+#else
+    const char* env = std::getenv("WII_PNGFLOW");
+    return env != nullptr && env[0] == '1';
+#endif
+}
+
+void PngTelemetryWriteState(const char* event, uint32_t stateAddr, uint32_t self, uint32_t ref) noexcept {
+    const auto now = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_pngflowStart).count();
+    const uint32_t points = g_pngflowPoints.load(std::memory_order_relaxed);
+    const uint32_t seq = g_pngflowSeq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    std::fprintf(stderr, "[wsr-vr] pngflow %s seq=%u state=0x%08X points=%u t=%.2f self=0x%08X ref=0x%08X\n",
+                 event, seq, stateAddr, points, now, self, ref);
+    std::fflush(stderr);
+    const std::filesystem::path path = RuntimeConfigFile::ApplicationDataDirectory() / "png_state.txt";
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (out) {
+        out << "event=" << event << " seq=" << seq << " state=0x" << std::hex << stateAddr << std::dec
+            << " points=" << points << " t=" << std::fixed << std::setprecision(2) << now << " self=0x" << std::hex
+            << self << " ref=0x" << ref << std::dec << "\n";
+    }
+}
+
+void PngTelemetryDumpWords(const char* label, uint32_t addr) noexcept {
+    if (addr == 0u || !Memory::Contains(addr, 0x200u)) {
+        return;
+    }
+    for (uint32_t line = 0; line < 16u; ++line) {
+        std::fprintf(stderr, "[wsr-vr] pngflow %s +0x%03X:", label, line * 0x20u);
+        for (uint32_t i = 0; i < 8u; ++i) {
+            const uint32_t off = line * 0x20u + i * 4u;
+            std::fprintf(stderr, " %08x", Memory::Read32(addr + off));
+        }
+        std::fprintf(stderr, "\n");
+    }
+    std::fflush(stderr);
+}
+}  // namespace
+
+void PngTelemetryReset() noexcept {
+    g_pngflowPoints.store(0u, std::memory_order_relaxed);
+    g_pngflowLastState.store(0u, std::memory_order_relaxed);
+}
+
+void PngTelemetryFlow(uint32_t stateAddr, const char* tag, uint32_t self, uint32_t ref) noexcept {
+    if (!PngTelemetryOn()) {
+        return;
+    }
+    if (g_pngflowLastState.load(std::memory_order_relaxed) == stateAddr) {
+        return;
+    }
+    g_pngflowLastState.store(stateAddr, std::memory_order_relaxed);
+    PngTelemetryWriteState(tag, stateAddr, self, ref);
+}
+
+void PngTelemetryReplay(uint32_t ref) noexcept {
+    if (!PngTelemetryOn()) {
+        return;
+    }
+    // 0x804802E8 runs every frame during non-VR replay playback; count and dump once on replay entry.
+    if (g_pngflowLastState.load(std::memory_order_relaxed) == 0x804802E8u) {
+        return;
+    }
+    g_pngflowLastState.store(0x804802E8u, std::memory_order_relaxed);
+    g_pngflowPoints.fetch_add(1u, std::memory_order_relaxed);
+    PngTelemetryWriteState("point", 0x804802E8u, 0u, ref);
+    PngTelemetryDumpWords("refdump", ref);
+}
 // Set by PngObservePosture from the player's Mii (immersive first person, stance posed). Read lock-free
 // by the wipe-draw skip (wsr_vr_culling.cpp) and the D-pad bridge (resort_wiimote_kbm.cpp).
 std::atomic<bool> g_pngFirstPerson{false};
