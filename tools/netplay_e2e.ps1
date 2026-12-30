@@ -123,14 +123,24 @@ function Initialize-SynthFiles {
 }
 
 # ----------------------------------------------------------------------------------------------- adb / Quest
+function Invoke-Adb {
+    param([string[]]$AdbArgs)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        return (& $script:Adb @AdbArgs 2>$null)
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
 function Adb-Sh {
     param([string]$Command)
-    $out = & $script:Adb shell $Command 2>$null
+    $out = Invoke-Adb @('shell', $Command)
     if ($null -eq $out) { return '' }
     return (($out -join "`n") -replace "`r", '').Trim()
 }
 function Get-AdbDevices {
-    $lines = & $script:Adb devices 2>$null | Select-Object -Skip 1
+    $lines = Invoke-Adb @('devices') | Select-Object -Skip 1
     return @($lines | Where-Object { $_ -match '\tdevice$' } | ForEach-Object { ($_ -split "`t")[0] })
 }
 function Get-QuestWindowState {
@@ -145,20 +155,21 @@ function Get-QuestWindowState {
     }
 }
 function Connect-Quest {
+    [void](Invoke-Adb @('start-server'))
     $devs = Get-AdbDevices
     if (-not $devs) {
         Write-Log "No adb device; trying Wi-Fi connect ${QuestIp}:5555" 'WARN'
-        & $script:Adb connect "${QuestIp}:5555" 2>$null | Out-Null
+        [void](Invoke-Adb @('connect', "${QuestIp}:5555"))
         Start-Sleep -Seconds 2
         $devs = Get-AdbDevices
     }
     if (-not $devs) { throw "No Quest over adb (USB or ${QuestIp}:5555). Connect the headset by USB or Wi-Fi debugging." }
     Write-Log "adb device: $($devs -join ', ')"
-    & $script:Adb shell 'input keyevent KEYCODE_WAKEUP; am broadcast -a com.oculus.vrpowermanager.prox_close' 2>$null | Out-Null
+    [void](Adb-Sh 'input keyevent KEYCODE_WAKEUP; am broadcast -a com.oculus.vrpowermanager.prox_close')
     Start-Sleep -Seconds 2
     $st = Get-QuestWindowState
     for ($i = 0; $i -lt 6 -and ($st.SensorLocked -or $st.Guardian -or -not $st.Wake); $i++) {
-        & $script:Adb shell 'input keyevent KEYCODE_WAKEUP; am broadcast -a com.oculus.vrpowermanager.prox_close' 2>$null | Out-Null
+        [void](Adb-Sh 'input keyevent KEYCODE_WAKEUP; am broadcast -a com.oculus.vrpowermanager.prox_close')
         Start-Sleep -Seconds 2
         $st = Get-QuestWindowState
     }
@@ -170,7 +181,7 @@ function Connect-Quest {
 }
 function Q-SetProp {
     param([string]$Name, [string]$Value)
-    & $script:Adb shell "setprop $Name $Value" 2>$null | Out-Null
+    [void](Adb-Sh "setprop $Name $Value")
 }
 function Q-Inject {
     param([string]$Buttons)
@@ -207,9 +218,9 @@ function Q-LogLines {
 function Q-Capture {
     param([string]$Name)
     $local = Join-Path $script:OutDir "$Name.png"
-    & $script:Adb shell 'screencap -p /data/local/tmp/e2e_cap.png' 2>$null | Out-Null
-    & $script:Adb pull /data/local/tmp/e2e_cap.png $local 2>$null | Out-Null
-    & $script:Adb shell 'rm -f /data/local/tmp/e2e_cap.png' 2>$null | Out-Null
+    [void](Adb-Sh 'screencap -p /data/local/tmp/e2e_cap.png')
+    [void](Invoke-Adb @('pull', '/data/local/tmp/e2e_cap.png', $local))
+    [void](Adb-Sh 'rm -f /data/local/tmp/e2e_cap.png')
     if (Test-Path $local) { Write-Log "quest capture $local ($((Get-Item $local).Length) bytes)"; return $local }
     Write-Log "quest capture failed for $Name" 'WARN'
     return ''
@@ -228,13 +239,13 @@ function ConvertFrom-FlowText {
 function Q-InstallConfig {
     $cfg = Join-Path $script:Repo 'tools\quest_config.toml'
     if (-not (Test-Path $cfg)) { throw "Missing $cfg" }
-    & $script:Adb shell "if [ -f $($script:RemoteRoot)/Config.toml ] && [ ! -f $($script:RemoteRoot)/Config.toml.e2e.bak ]; then cp $($script:RemoteRoot)/Config.toml $($script:RemoteRoot)/Config.toml.e2e.bak; fi" 2>$null | Out-Null
-    & $script:Adb push $cfg "$($script:RemoteRoot)/Config.toml" 2>$null | Out-Null
-    & $script:Adb shell "chmod 666 $($script:RemoteRoot)/Config.toml" 2>$null | Out-Null
+    [void](Adb-Sh "if [ -f $($script:RemoteRoot)/Config.toml ] && [ ! -f $($script:RemoteRoot)/Config.toml.e2e.bak ]; then cp $($script:RemoteRoot)/Config.toml $($script:RemoteRoot)/Config.toml.e2e.bak; fi")
+    [void](Invoke-Adb @('push', $cfg, "$($script:RemoteRoot)/Config.toml"))
+    [void](Adb-Sh "chmod 666 $($script:RemoteRoot)/Config.toml")
     Write-Log "Quest Config.toml pushed from $cfg"
 }
 function Q-RestoreConfig {
-    & $script:Adb shell "if [ -f $($script:RemoteRoot)/Config.toml.e2e.bak ]; then cp $($script:RemoteRoot)/Config.toml.e2e.bak $($script:RemoteRoot)/Config.toml && rm -f $($script:RemoteRoot)/Config.toml.e2e.bak && echo restored; else echo nobak; fi" 2>$null | Out-Null
+    [void](Adb-Sh "if [ -f $($script:RemoteRoot)/Config.toml.e2e.bak ]; then cp $($script:RemoteRoot)/Config.toml.e2e.bak $($script:RemoteRoot)/Config.toml && rm -f $($script:RemoteRoot)/Config.toml.e2e.bak && echo restored; else echo nobak; fi")
 }
 
 # ----------------------------------------------------------------------------------------------- PC helpers
@@ -657,7 +668,7 @@ function Invoke-QuestBuildInstall {
     $prevEAP = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     $qc = -1
     try {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $script:Repo 'tools\quest_build.ps1') -Install *> (Join-Path $script:OutDir 'quest_build.txt')
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $script:Kit 'tools\quest_build.ps1') -Install *> (Join-Path $script:OutDir 'quest_build.txt')
         $qc = $LASTEXITCODE
     } finally { $ErrorActionPreference = $prevEAP }
     if ($qc -ne 0) { throw "Quest APK build/install failed ($qc); see $(Join-Path $script:OutDir 'quest_build.txt')" }
@@ -846,14 +857,16 @@ function Invoke-P1ServeQuest {
     Set-Pointer -Player 1 -X '-0.51' -Y '-0.06'
     Start-Sleep -Milliseconds 250
     $S = Next-Seq
-    $cmd = "setprop debug.wiicompiled.pose6dof ${S}1:0,0,0,0,0,0,0.0,0.0,0.0; sleep 0.12; " +
-           "setprop debug.wiicompiled.inject ${S}2:a; sleep 0.22; " +
-           "setprop debug.wiicompiled.pose6dof ${S}3:0,0,0,0,0,0,0.02,0.20,-0.08; sleep 0.09; " +
-           "setprop debug.wiicompiled.pose6dof ${S}4:0,0,0,0,0,0,0.06,0.42,-0.22; sleep 0.09; " +
-           "setprop debug.wiicompiled.pose6dof ${S}5:0,0,0,0,0,0,0.10,0.58,-0.40; sleep 0.10; " +
-           "setprop debug.wiicompiled.pose6dof ${S}6:0,0,0,0,0,0,0.08,0.45,-0.60"
+    $s1 = $S + 1; $s2 = $S + 2; $s3 = $S + 3; $s4 = $S + 4; $s5 = $S + 5; $s6 = $S + 6
+    $cmd = "setprop debug.wiicompiled.pose6dof off; sleep 0.15; " +
+           "setprop debug.wiicompiled.inject ${s2}:a; sleep 0.22; " +
+           "setprop debug.wiicompiled.pose6dof ${s3}:0,0,0,0,0,0,0.02,0.20,-0.08; sleep 0.09; " +
+           "setprop debug.wiicompiled.pose6dof ${s4}:0,0,0,0,0,0,0.06,0.42,-0.22; sleep 0.09; " +
+           "setprop debug.wiicompiled.pose6dof ${s5}:0,0,0,0,0,0,0.10,0.58,-0.40; sleep 0.10; " +
+           "setprop debug.wiicompiled.pose6dof ${s6}:0,0,0,0,0,0,0.08,0.45,-0.60; sleep 0.25; " +
+           "setprop debug.wiicompiled.pose6dof off"
     Adb-Sh $cmd | Out-Null
-    $script:Seq = $S + 6
+    $script:Seq = $s6
     Start-Sleep -Milliseconds 900
     $st = Get-HostFlowState
     return ((Get-HostLogCount 'png paddle contact') -gt $contactBefore) -or
@@ -1054,8 +1067,9 @@ function Invoke-E2E {
 
         # ---------- PC client (Player 2) ----------
         $pcUserData = Join-Path $script:OutDir 'p2_userdata'
+        $seed = if ($NandSeedDir) { $NandSeedDir } else { Join-Path $script:GameDir 'UserData\NAND' }
         Set-Pointer -Player 2 -X '0.5' -Y '0.0'
-        $script:PcProc = Start-PcPeer -Role 'client' -TargetIp $QuestIp -UserData $pcUserData -SynthPath $script:SynthP2
+        $script:PcProc = Start-PcPeer -Role 'client' -TargetIp $QuestIp -UserData $pcUserData -SynthPath $script:SynthP2 -SeedNand $seed
         $script:ClientLog = Wait-PcLogReady -UserDataDir $pcUserData -RoleTag 'client' -TimeoutSec 40
         Add-Check 'PC client reached netplay lobby' ([bool]$script:ClientLog)
         if (-not $script:ClientLog) { throw 'PC client did not reach the netplay client lobby' }
