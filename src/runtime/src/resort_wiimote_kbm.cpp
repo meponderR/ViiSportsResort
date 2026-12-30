@@ -36,6 +36,9 @@
 #include "aurora_events.h"
 #include "guest_function_imports.h"
 #include <chrono>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 extern "C" int g_gxFrameCount;
 
 #include "hle_stubs.h"
@@ -291,6 +294,13 @@ void Announce() {
     CurrentRemote().announced = true;
     LoadConventions();
     CurrentRemote().log = std::getenv("RESORT_WIIMOTE_LOG") != nullptr;
+#if defined(__ANDROID__)
+    if (!CurrentRemote().log) {
+        char logProp[PROP_VALUE_MAX]{};
+        CurrentRemote().log = __system_property_get("debug.wiicompiled.wiimotelog", logProp) > 0 &&
+                              logProp[0] == '1';
+    }
+#endif
     std::fprintf(stderr,
                  "[wiimote] virtual Wii Remote + MotionPlus on channel %u (keyboard/mouse or DualSense)\n"
                  "[wiimote]   pointer: mouse | A: left click / Z | B: right click / X | 1 / 2: 1 / 2\n"
@@ -1715,9 +1725,10 @@ extern "C" int32_t KPADReadEx_HLE(uint32_t chan, uint32_t buf, uint32_t len, uin
                             edgeBase);
             }
             if (CurrentRemote().log && CurrentRemote().recent[0].hold != readerPrevHold) {
-                std::fprintf(stderr, "[wiimote] read buf=0x%08X n=%u hold 0x%04X -> 0x%04X mpls=%d ptr=(%.2f,%.2f)%s\n",
-                             buf, n, readerPrevHold, CurrentRemote().recent[0].hold, mpls ? 1 : 0, CurrentRemote().recent[0].posX,
-                             CurrentRemote().recent[0].posY, CurrentRemote().recent[0].pointerValid ? "" : " offscreen");
+                std::fprintf(stderr, "[wiimote] read chan=%u buf=0x%08X n=%u hold 0x%04X -> 0x%04X mpls=%d ptr=(%.2f,%.2f)%s\n",
+                             chan, buf, n, readerPrevHold, CurrentRemote().recent[0].hold, mpls ? 1 : 0,
+                             CurrentRemote().recent[0].posX, CurrentRemote().recent[0].posY,
+                             CurrentRemote().recent[0].pointerValid ? "" : " offscreen");
             }
             readerPrevHold = CurrentRemote().recent[0].hold;
             // KPAD keeps a copy of the newest status at the start of its channel state.

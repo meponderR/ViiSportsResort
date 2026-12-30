@@ -222,8 +222,9 @@ VirtualGamepadRelay& Relay() {
 #if defined(__ANDROID__)
 // Debug-only remote button presses for headset experiments driven over adb, so
 // a menu can be reached without someone wearing the headset:
-//   adb shell setprop debug.wiicompiled.inject <sequence>:<button>
-// A new sequence number holds the button for kInjectHoldFrames XR frames.
+//   adb shell setprop debug.wiicompiled.inject <sequence>:<button>[+<button>...]
+// A new sequence number holds the button(s) for kInjectHoldFrames XR frames; chords
+// such as `a+b` (title screen) or `a+down` are joined with '+'.
 // Buttons: a, b, x, y, start, up, down, left, right, and for the Wii Remote
 // presentation also home, c and z (x/y/start press 1/2/+ there, and the
 // directions push the Nunchuk stick). `panel` presses the settings panel's
@@ -276,7 +277,84 @@ void PollInjection() {
 
 bool Injected(const char* button) {
     const InjectedPress& press = Injection();
-    return press.frames_left > 0 && press.button == button;
+    if (press.frames_left == 0) {
+        return false;
+    }
+    const size_t want = std::strlen(button);
+    const std::string& spec = press.button;
+    size_t pos = 0;
+    while (pos <= spec.size()) {
+        size_t sep = spec.find('+', pos);
+        if (sep == std::string::npos) {
+            sep = spec.size();
+        }
+        if (sep - pos == want && spec.compare(pos, want, button) == 0) {
+            return true;
+        }
+        pos = sep + 1;
+    }
+    return false;
+}
+
+// Debug-only synthetic Wii Remote IR pointer for unattended menu automation:
+//   adb shell setprop debug.wiicompiled.pointer <seq>:<x>,<y>   (KPAD-normalized: x -1 left..+1 right, y -1 top..+1 bottom)
+//   adb shell setprop debug.wiicompiled.pointer off
+struct SyntheticPointer {
+    long sequence = -1;
+    uint32_t poll_countdown = 0;
+    bool active = false;
+    float x = 0.0f;
+    float y = 0.0f;
+};
+
+SyntheticPointer& SyntheticPointerState() {
+    static SyntheticPointer state;
+    return state;
+}
+
+void PollSyntheticPointer() {
+    SyntheticPointer& st = SyntheticPointerState();
+    if (st.poll_countdown > 0) {
+        --st.poll_countdown;
+        return;
+    }
+    st.poll_countdown = 1;
+    char value[PROP_VALUE_MAX]{};
+    if (__system_property_get("debug.wiicompiled.pointer", value) <= 0 || std::strcmp(value, "off") == 0) {
+        st.active = false;
+        return;
+    }
+    char* end = nullptr;
+    const long seq = std::strtol(value, &end, 10);
+    if (end == value || *end != ':' || seq == st.sequence) {
+        return;
+    }
+    const bool first_read = st.sequence < 0;
+    st.sequence = seq;
+    if (first_read) {
+        return; // A value left over from an earlier run is not a new request.
+    }
+    float x = 0.0f, y = 0.0f;
+    if (std::sscanf(end + 1, "%f,%f", &x, &y) == 2) {
+        st.x = std::clamp(x, -1.0f, 1.0f);
+        st.y = std::clamp(y, -1.0f, 1.0f);
+        st.active = true;
+        std::fprintf(stderr, "[vr-inject] pointer=(%.3f,%.3f)\n", st.x, st.y);
+        std::fflush(stderr);
+    } else {
+        st.active = false;
+    }
+}
+
+bool SyntheticPointerActive(float& x, float& y) {
+    PollSyntheticPointer();
+    const SyntheticPointer& st = SyntheticPointerState();
+    if (!st.active) {
+        return false;
+    }
+    x = st.x;
+    y = st.y;
+    return true;
 }
 
 // Debug-only synthetic 6DoF pose offset for unattended headset verification:
@@ -389,6 +467,7 @@ using ConvertNowToXrTime = XrResult(XRAPI_PTR*)(XrInstance, const struct timespe
 #else
 void PollInjection() {}
 bool Injected(const char*) { return false; }
+bool SyntheticPointerActive(float&, float&) { return false; }
 void ApplySynthetic6Dof(DrivingSnapshot&) noexcept {}
 bool FpsLogEnabled() noexcept { return false; }
 
@@ -1446,7 +1525,14 @@ void OpenXRInput::PublishWiiRemote(XrTime input_time, const OpenXRPointerScreen&
         m_horizon = wii_remote::Horizon(aims[1], target);
     }
     const wii_remote::ScreenHit pointer = m_pointer.Update(hit, input_time);
-    if (pointer.valid) {
+    float injected_pointer_x = 0.0f;
+    float injected_pointer_y = 0.0f;
+    if (SyntheticPointerActive(injected_pointer_x, injected_pointer_y)) {
+        sample.pointer_valid = true;
+        sample.pointer = {injected_pointer_x, injected_pointer_y};
+        sample.horizon = {1.0f, 0.0f};
+        sample.distance_meters = pointer.valid ? pointer.distance_meters : 2.0f;
+    } else if (pointer.valid) {
         sample.pointer_valid = true;
         sample.pointer = wii_remote::KpadPosition(pointer);
         // Held with the position through a tracking blip.

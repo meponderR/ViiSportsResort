@@ -261,9 +261,9 @@ switch ($Action) {
     }
     'restore' {
         Restore-Config
-        & $adb shell 'setprop debug.wiicompiled.pose6dof off' | Out-Null
+        & $adb shell 'setprop debug.wiicompiled.pose6dof off; setprop debug.wiicompiled.pointer off; setprop debug.wiicompiled.inject 0:none; setprop debug.wiicompiled.wiimotelog 0' | Out-Null
     }
     'sleep' {
-        & $adb shell 'setprop debug.wiicompiled.pose6dof off; am broadcast -a com.oculus.vrpowermanager.automation_disable' | Out-Null
+        & $adb shell 'setprop debug.wiicompiled.pose6dof off; setprop debug.wiicompiled.pointer off; setprop debug.wiicompiled.inject 0:none; setprop debug.wiicompiled.wiimotelog 0; setprop debug.wiicompiled.fpslog 0; am force-stop org.viisports.quest; am broadcast -a com.oculus.vrpowermanager.automation_disable' | Out-Null
     }
 }
