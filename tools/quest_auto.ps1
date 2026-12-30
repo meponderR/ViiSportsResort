@@ -35,12 +35,14 @@ function Get-QuestState {
     if (-not $devs) { throw 'No Quest connected over adb.' }
     $power = (& $adb shell dumpsys power) | Select-String -Pattern 'mWakefulness=|mHoldingDisplaySuspendBlocker=' | Out-String
     $sensorLock = (& $adb shell dumpsys window) | Select-String -Pattern 'SensorLockActivity' | Select-Object -First 1
+    $guardianDlg = (& $adb shell dumpsys window) | Select-String -Pattern 'GuardianDialogActivity' | Select-Object -First 1
     $proc = (& $adb shell ps -A) | Select-String -Pattern 'viisports' | Out-String
     $gpuClk = (& $adb shell cat /sys/class/kgsl/kgsl-3d0/clock_mhz 2>$null).Trim()
     $gpuBusy = (& $adb shell cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>$null).Trim()
     [PSCustomObject]@{
         Wake = ($power -match 'mWakefulness=Awake')
         SensorLocked = ($null -ne $sensorLock)
+        GuardianDialog = ($null -ne $guardianDlg)
         Running = ($proc.Trim().Length -gt 0)
         GpuClockMhz = $gpuClk
         GpuBusy = $gpuBusy
@@ -111,6 +113,11 @@ function Assert-Unlocked([object]$state) {
         Write-Host 'BLOCKED: Quest SensorLockActivity is active ("Presiona el boton de encendido para activar las camaras y los microfonos").' -ForegroundColor Yellow
         Write-Host 'Press the physical power button on the Quest 3S once, then re-run this command.' -ForegroundColor Yellow
         exit 2
+    }
+    if ($state.GuardianDialog) {
+        Write-Host 'BLOCKED: Quest GuardianDialogActivity is showing (boundary/Guardian confirmation needed in headset).' -ForegroundColor Yellow
+        Write-Host 'Put on the headset or confirm the boundary dialog once, then re-run this command.' -ForegroundColor Yellow
+        exit 3
     }
 }
 
