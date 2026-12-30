@@ -3552,6 +3552,53 @@ void EnsureEmblemTextureLoaded() {
     }
 }
 
+// Fit font size cleanly inside maxWidth so NO label can ever clip or overflow a box.
+float FitFontSize(ImFont* font, const char* text, float maxWidth, float idealSize, float minSize) {
+    if (text == nullptr || *text == '\0' || maxWidth <= 4.0f) {
+        return idealSize;
+    }
+    const ImVec2 sz = font->CalcTextSizeA(idealSize, FLT_MAX, 0.0f, text);
+    if (sz.x <= maxWidth) {
+        return idealSize;
+    }
+    const float scaled = idealSize * (maxWidth / std::max(1.0f, sz.x));
+    return std::max(minSize, scaled);
+}
+
+// 4-stop glossy liquid-glass fill (authentic 2009 Wii Sports Resort Frutiger-Aero curvature:
+// bright top tint -> rich jewel mid-band -> luminous bottom caustic bounce glow).
+void AddAeroLiquidGlassRect(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding,
+                            ImU32 colTop, ImU32 colMid, ImU32 colDeep, ImU32 colBounce,
+                            ImDrawFlags flags = ImDrawFlags_RoundCornersAll) {
+    if (p1.x <= p0.x || p1.y <= p0.y) {
+        return;
+    }
+    const int vtxStart = dl->VtxBuffer.Size;
+    dl->AddRectFilled(p0, p1, IM_COL32_WHITE, rounding, flags);
+    const int vtxEnd = dl->VtxBuffer.Size;
+    const float h = std::max(1.0f, p1.y - p0.y);
+    const ImVec4 c0 = ImGui::ColorConvertU32ToFloat4(colTop);
+    const ImVec4 c1 = ImGui::ColorConvertU32ToFloat4(colMid);
+    const ImVec4 c2 = ImGui::ColorConvertU32ToFloat4(colDeep);
+    const ImVec4 c3 = ImGui::ColorConvertU32ToFloat4(colBounce);
+    const auto lerp4 = [](const ImVec4& a, const ImVec4& b, float u) -> ImVec4 {
+        return ImVec4(a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u,
+                      a.z + (b.z - a.z) * u, a.w + (b.w - a.w) * u);
+    };
+    for (int i = vtxStart; i < vtxEnd; ++i) {
+        const float t = std::clamp((dl->VtxBuffer[i].pos.y - p0.y) / h, 0.0f, 1.0f);
+        ImVec4 c;
+        if (t < 0.44f) {
+            c = lerp4(c0, c1, t / 0.44f);
+        } else if (t < 0.78f) {
+            c = lerp4(c1, c2, (t - 0.44f) / 0.34f);
+        } else {
+            c = lerp4(c2, c3, (t - 0.78f) / 0.22f);
+        }
+        dl->VtxBuffer[i].col = ImGui::ColorConvertFloat4ToU32(c);
+    }
+}
+
 void AddRoundedRectGradientV(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding,
                              ImU32 colTop, ImU32 colMid, ImU32 colBot,
                              ImDrawFlags flags = ImDrawFlags_RoundCornersAll) {
@@ -3582,12 +3629,41 @@ void AddRoundedRectGradientV(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float roundin
 }
 
 void AddSoftDropShadow(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, float s) {
-    dl->AddRectFilled(ImVec2(p0.x - 1.0f * s, p0.y + 4.0f * s),
-                      ImVec2(p1.x + 2.0f * s, p1.y + 7.0f * s),
-                      IM_COL32(12, 74, 130, 38), rounding + 2.0f * s);
-    dl->AddRectFilled(ImVec2(p0.x, p0.y + 2.0f * s),
-                      ImVec2(p1.x + 1.0f * s, p1.y + 4.0f * s),
-                      IM_COL32(12, 74, 130, 48), rounding + 1.0f * s);
+    dl->AddRectFilled(ImVec2(p0.x - 2.0f * s, p0.y + 5.0f * s),
+                      ImVec2(p1.x + 2.0f * s, p1.y + 9.0f * s),
+                      IM_COL32(8, 62, 118, 28), rounding + 3.0f * s);
+    dl->AddRectFilled(ImVec2(p0.x - 0.5f * s, p0.y + 2.5f * s),
+                      ImVec2(p1.x + 0.5f * s, p1.y + 5.0f * s),
+                      IM_COL32(8, 62, 118, 46), rounding + 1.5f * s);
+}
+
+// Draws the iconic Wii Sports Resort upper liquid-glass specular dome + subtle bottom caustic rim.
+void AddAeroSpecularOverlay(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding,
+                            int topGlossAlpha, int bounceAlpha, float s) {
+    const float h = p1.y - p0.y;
+    const float insetX = std::max(3.0f, 4.0f * s);
+    const float insetY = std::max(2.0f, 3.0f * s);
+    const ImVec2 sheen0(p0.x + insetX, p0.y + insetY);
+    const ImVec2 sheen1(p1.x - insetX, p0.y + h * 0.48f);
+    if (sheen1.x > sheen0.x + 4.0f && sheen1.y > sheen0.y + 4.0f) {
+        const float sheenR = std::min(rounding - insetY, (sheen1.y - sheen0.y) * 0.92f);
+        AddRoundedRectGradientV(dl, sheen0, sheen1, std::max(4.0f, sheenR),
+                                IM_COL32(255, 255, 255, topGlossAlpha),
+                                IM_COL32(255, 255, 255, (topGlossAlpha * 42) / 100),
+                                IM_COL32(255, 255, 255, 10),
+                                ImDrawFlags_RoundCornersTop);
+    }
+    if (bounceAlpha > 0 && h > 20.0f) {
+        const ImVec2 b0(p0.x + insetX * 1.5f, p1.y - h * 0.22f);
+        const ImVec2 b1(p1.x - insetX * 1.5f, p1.y - insetY);
+        if (b1.x > b0.x + 4.0f && b1.y > b0.y + 3.0f) {
+            AddRoundedRectGradientV(dl, b0, b1, std::max(3.0f, (b1.y - b0.y) * 0.85f),
+                                    IM_COL32(230, 252, 255, 0),
+                                    IM_COL32(230, 252, 255, bounceAlpha / 2),
+                                    IM_COL32(255, 255, 255, bounceAlpha),
+                                    ImDrawFlags_RoundCornersBottom);
+        }
+    }
 }
 
 void DrawBackdrop(ImDrawList* dl, ImVec2 vpPos, ImVec2 vpSize, double timeSec) {
@@ -3784,145 +3860,153 @@ bool DrawWuhuGlossPill(ImDrawList* dl, ImFont* font, const char* id, ImVec2 pos,
     const float h = size.y;
     const float rounding = h * 0.5f;
 
-    ImU32 topCol = kPillTop;
-    ImU32 midCol = kPillMid;
-    ImU32 botCol = kPillBot;
+    ImU32 topCol = IM_COL32(248, 254, 255, 224);
+    ImU32 midCol = IM_COL32(214, 244, 255, 218);
+    ImU32 deepCol = IM_COL32(146, 220, 250, 226);
+    ImU32 bounceCol = IM_COL32(218, 248, 255, 232);
     ImU32 titleCol = kTextNavy;
-    ImU32 subCol = kTextSlate;
+    ImU32 subCol = IM_COL32(42, 92, 130, 245);
     ImU32 rimCol = kWhite;
-    ImU32 bevelCol = kAquaRim;
-    ImU32 medallionBg = IM_COL32(255, 255, 255, 235);
+    ImU32 bevelCol = IM_COL32(72, 194, 244, 220);
+    ImU32 medallionBg = IM_COL32(255, 255, 255, 242);
     ImU32 medallionFg = kResortBlue;
 
     switch (style) {
     case PillStyle::AquaWhite:
         break;
     case PillStyle::HeroBlue:
-        topCol = kHeroTop;
-        midCol = kHeroMid;
-        botCol = kHeroBot;
+        topCol = IM_COL32(122, 224, 255, 242);
+        midCol = IM_COL32(34, 178, 248, 242);
+        deepCol = IM_COL32(4, 126, 218, 248);
+        bounceCol = IM_COL32(76, 208, 255, 246);
         titleCol = kWhite;
-        subCol = IM_COL32(226, 248, 255, 245);
-        bevelCol = IM_COL32(14, 114, 198, 235);
-        medallionBg = IM_COL32(255, 255, 255, 240);
+        subCol = IM_COL32(232, 250, 255, 248);
+        bevelCol = IM_COL32(16, 122, 206, 235);
+        medallionBg = IM_COL32(255, 255, 255, 245);
         medallionFg = kResortBlue;
         break;
     case PillStyle::Emerald:
-        topCol = IM_COL32(94, 235, 166, 255);
-        midCol = IM_COL32(42, 206, 128, 255);
-        botCol = IM_COL32(22, 166, 98, 255);
+        topCol = IM_COL32(128, 245, 186, 240);
+        midCol = IM_COL32(44, 212, 134, 242);
+        deepCol = IM_COL32(18, 162, 94, 248);
+        bounceCol = IM_COL32(114, 240, 178, 242);
         titleCol = kWhite;
-        subCol = IM_COL32(232, 255, 244, 245);
-        bevelCol = IM_COL32(18, 134, 80, 235);
-        medallionBg = IM_COL32(255, 255, 255, 235);
+        subCol = IM_COL32(234, 255, 245, 248);
+        bevelCol = IM_COL32(16, 134, 78, 235);
+        medallionBg = IM_COL32(255, 255, 255, 240);
         medallionFg = IM_COL32(20, 152, 90, 255);
         break;
     case PillStyle::Coral:
-        topCol = IM_COL32(255, 128, 128, 255);
-        midCol = IM_COL32(238, 84, 84, 255);
-        botCol = IM_COL32(202, 48, 48, 255);
+        topCol = IM_COL32(255, 152, 152, 242);
+        midCol = IM_COL32(242, 88, 88, 244);
+        deepCol = IM_COL32(198, 42, 46, 248);
+        bounceCol = IM_COL32(255, 142, 142, 242);
         titleCol = kWhite;
-        subCol = IM_COL32(255, 236, 236, 245);
+        subCol = IM_COL32(255, 238, 238, 248);
         bevelCol = IM_COL32(168, 36, 36, 235);
-        medallionBg = IM_COL32(255, 255, 255, 235);
+        medallionBg = IM_COL32(255, 255, 255, 240);
         medallionFg = kCoral;
         break;
     case PillStyle::Muted:
-        topCol = IM_COL32(232, 240, 246, 225);
-        midCol = IM_COL32(210, 224, 234, 225);
-        botCol = IM_COL32(188, 206, 218, 225);
-        titleCol = IM_COL32(118, 138, 154, 230);
-        subCol = IM_COL32(132, 150, 164, 220);
+        topCol = IM_COL32(234, 242, 248, 205);
+        midCol = IM_COL32(210, 224, 234, 205);
+        deepCol = IM_COL32(186, 204, 218, 210);
+        bounceCol = IM_COL32(218, 232, 242, 208);
+        titleCol = IM_COL32(112, 132, 148, 230);
+        subCol = IM_COL32(128, 148, 162, 220);
         rimCol = IM_COL32(255, 255, 255, 195);
-        bevelCol = IM_COL32(166, 186, 200, 200);
+        bevelCol = IM_COL32(166, 186, 200, 190);
         medallionBg = IM_COL32(244, 248, 252, 200);
         medallionFg = IM_COL32(132, 150, 164, 220);
         break;
     }
 
     if (disabled) {
-        topCol = IM_COL32(232, 240, 246, 215);
-        midCol = IM_COL32(212, 224, 234, 215);
-        botCol = IM_COL32(192, 208, 220, 215);
-        titleCol = IM_COL32(124, 144, 160, 220);
-        subCol = IM_COL32(138, 156, 170, 210);
-        medallionFg = IM_COL32(138, 156, 170, 210);
+        topCol = IM_COL32(232, 240, 246, 195);
+        midCol = IM_COL32(212, 224, 234, 195);
+        deepCol = IM_COL32(190, 206, 218, 200);
+        bounceCol = IM_COL32(214, 228, 238, 195);
+        titleCol = IM_COL32(120, 140, 156, 220);
+        subCol = IM_COL32(134, 152, 166, 210);
+        medallionFg = IM_COL32(134, 152, 166, 210);
     }
 
     AddSoftDropShadow(dl, p0, p1, rounding, s);
 
-    // Warm orange-gold Wuhu selection/hover halo
+    // Warm orange-gold Wuhu selection/hover aura (double outer bloom)
     if ((hovered || selected) && !disabled) {
-        dl->AddRect(ImVec2(p0.x - 4.0f * s, p0.y - 4.0f * s),
-                    ImVec2(p1.x + 4.0f * s, p1.y + 4.0f * s),
-                    IM_COL32(255, 155, 26, selected ? 140 : 95), rounding + 4.0f * s, 0, 5.0f * s);
-        dl->AddRect(ImVec2(p0.x - 2.0f * s, p0.y - 2.0f * s),
-                    ImVec2(p1.x + 2.0f * s, p1.y + 2.0f * s),
-                    kSelectedOrange, rounding + 2.0f * s, 0, 2.5f * s);
+        dl->AddRect(ImVec2(p0.x - 5.0f * s, p0.y - 5.0f * s),
+                    ImVec2(p1.x + 5.0f * s, p1.y + 5.0f * s),
+                    IM_COL32(255, 168, 42, selected ? 135 : 95), rounding + 5.0f * s, 0, 5.5f * s);
+        dl->AddRect(ImVec2(p0.x - 2.2f * s, p0.y - 2.2f * s),
+                    ImVec2(p1.x + 2.2f * s, p1.y + 2.2f * s),
+                    kSelectedOrange, rounding + 2.2f * s, 0, 2.6f * s);
     }
 
-    // Glossy 3-stop vertical gradient body
-    AddRoundedRectGradientV(dl, p0, p1, rounding, topCol, midCol, botCol);
+    // 4-zone liquid-glass convex fill + specular dome + bottom caustic bounce
+    AddAeroLiquidGlassRect(dl, p0, p1, rounding, topCol, midCol, deepCol, bounceCol);
+    const int glossAlpha = (style == PillStyle::AquaWhite) ? 215 : 178;
+    const int bounceAlpha = (style == PillStyle::AquaWhite) ? 130 : 105;
+    AddAeroSpecularOverlay(dl, p0, p1, rounding, glossAlpha, bounceAlpha, s);
 
-    // Upper 46% specular glass highlight sheen
-    const float inset = std::max(2.0f, 3.0f * s);
-    const ImVec2 sheen0(p0.x + inset, p0.y + inset * 0.8f);
-    const ImVec2 sheen1(p1.x - inset, p0.y + h * 0.48f);
-    const float sheenRound = std::max(4.0f, (sheen1.y - sheen0.y) * 0.85f);
-    const int sheenTopAlpha = (style == PillStyle::AquaWhite) ? 205 : 155;
-    AddRoundedRectGradientV(dl, sheen0, sheen1, sheenRound,
-                            IM_COL32(255, 255, 255, sheenTopAlpha),
-                            IM_COL32(255, 255, 255, sheenTopAlpha / 2),
-                            IM_COL32(255, 255, 255, 18),
-                            ImDrawFlags_RoundCornersTop);
+    // Thick bright white outer candy shell + subtle inner aqua refraction bevel
+    dl->AddRect(p0, p1, rimCol, rounding, 0, std::max(2.2f, 3.2f * s));
+    dl->AddRect(ImVec2(p0.x + 2.4f * s, p0.y + 2.4f * s),
+                ImVec2(p1.x - 2.4f * s, p1.y - 2.4f * s),
+                bevelCol, std::max(2.0f, rounding - 2.4f * s), 0, std::max(1.0f, 1.3f * s));
 
-    // 3px white outer rim + 1px inner aqua bevel
-    dl->AddRect(p0, p1, rimCol, rounding, 0, std::max(2.0f, 2.8f * s));
-    dl->AddRect(ImVec2(p0.x + 2.0f * s, p0.y + 2.0f * s),
-                ImVec2(p1.x - 2.0f * s, p1.y - 2.0f * s),
-                bevelCol, std::max(2.0f, rounding - 2.0f * s), 0, std::max(1.0f, 1.2f * s));
-
-    // Left circular medallion icon (optional)
-    float textLeft = p0.x + 16.0f * s;
+    // Left circular embossed glass medallion icon (optional)
     const bool hasText = (title != nullptr && *title != '\0');
+    const float sidePad = std::max(10.0f, 14.0f * s);
+    float textLeft = p0.x + sidePad;
     if (icon != MedallionIcon::None) {
-        const float medR = std::min(h * 0.36f, 28.0f * s);
-        const ImVec2 medC(hasText ? (p0.x + h * 0.50f) : ((p0.x + p1.x) * 0.5f), (p0.y + p1.y) * 0.5f);
-        dl->AddCircleFilled(ImVec2(medC.x, medC.y + 1.5f * s), medR + 1.0f * s, IM_COL32(12, 74, 130, 52), 28);
+        const float medR = std::min(h * 0.35f, 29.0f * s);
+        const ImVec2 medC(hasText ? (p0.x + std::max(h * 0.48f, medR + 10.0f * s)) : ((p0.x + p1.x) * 0.5f),
+                          (p0.y + p1.y) * 0.5f);
+        dl->AddCircleFilled(ImVec2(medC.x, medC.y + 2.0f * s), medR + 1.2f * s, IM_COL32(10, 66, 122, 58), 28);
         dl->AddCircleFilled(medC, medR, medallionBg, 28);
-        dl->AddCircle(medC, medR, kAquaRim, 28, std::max(1.0f, 1.5f * s));
+        // Subtle top glass sheen on the circular medallion
+        dl->AddCircleFilled(ImVec2(medC.x, medC.y - medR * 0.24f), medR * 0.62f, IM_COL32(255, 255, 255, 110), 20);
+        dl->AddCircle(medC, medR, kAquaRim, 28, std::max(1.2f, 1.6f * s));
         DrawMedallionIcon(dl, medC, medR, icon, medallionFg, s);
-        textLeft = medC.x + medR + 12.0f * s;
+        textLeft = medC.x + medR + std::max(8.0f, 11.0f * s);
     }
 
     if (hasText) {
         const bool hasSub = (subtitle != nullptr && *subtitle != '\0');
-        const float titleSize = std::clamp(h * (hasSub ? 0.34f : 0.44f), 12.5f, 30.0f * s);
-        const float subSize = std::clamp(h * 0.23f, 11.0f, 20.0f * s);
+        const float textRight = p1.x - sidePad;
+        const float availW = std::max(12.0f, textRight - textLeft);
+        const float idealTitle = std::clamp(h * (hasSub ? 0.33f : 0.43f), 12.5f, 30.0f * s);
+        const float idealSub = std::clamp(h * 0.21f, 10.5f, 19.0f * s);
+        const float titleSize = FitFontSize(font, title, availW, idealTitle, 10.0f);
+        const float subSize = hasSub ? FitFontSize(font, subtitle, availW, idealSub, 9.5f) : 0.0f;
         const ImVec2 titleSz = font->CalcTextSizeA(titleSize, FLT_MAX, 0.0f, title);
         const ImVec2 subSz = hasSub ? font->CalcTextSizeA(subSize, FLT_MAX, 0.0f, subtitle) : ImVec2(0.0f, 0.0f);
-        const float textRight = p1.x - 14.0f * s;
-        const float availW = std::max(8.0f, textRight - textLeft);
 
-        dl->PushClipRect(ImVec2(p0.x + 6.0f * s, p0.y + 2.0f), ImVec2(p1.x - 6.0f * s, p1.y - 2.0f), true);
+        dl->PushClipRect(ImVec2(p0.x + 4.0f, p0.y + 2.0f), ImVec2(p1.x - 4.0f, p1.y - 2.0f), true);
         if (hasSub) {
-            const float gap = 2.0f * s;
+            const float gap = std::max(2.0f, 3.0f * s);
             const float totalH = titleSz.y + gap + subSz.y;
             const float startY = p0.y + (h - totalH) * 0.5f;
-            const float tx = (icon == MedallionIcon::None) ? (textLeft + std::max(0.0f, (availW - titleSz.x) * 0.5f)) : textLeft;
-            const float sx = (icon == MedallionIcon::None) ? (textLeft + std::max(0.0f, (availW - subSz.x) * 0.5f)) : textLeft;
+            const float tx = (icon == MedallionIcon::None)
+                                 ? (textLeft + std::max(0.0f, (availW - titleSz.x) * 0.5f))
+                                 : textLeft;
+            const float sx = (icon == MedallionIcon::None)
+                                 ? (textLeft + std::max(0.0f, (availW - subSz.x) * 0.5f))
+                                 : textLeft;
             if (style != PillStyle::AquaWhite && style != PillStyle::Muted && !disabled) {
-                dl->AddText(font, titleSize, ImVec2(tx, startY + 1.5f * s), IM_COL32(8, 52, 96, 120), title);
+                dl->AddText(font, titleSize, ImVec2(tx, startY + 1.5f * s), IM_COL32(8, 52, 96, 130), title);
             }
             dl->AddText(font, titleSize, ImVec2(tx, startY), titleCol, title);
             dl->AddText(font, subSize, ImVec2(sx, startY + titleSz.y + gap), subCol, subtitle);
         } else {
+            // Center cleanly inside the available text region (even with a left medallion!)
             const float tx = (icon == MedallionIcon::None)
-                                 ? (p0.x + std::max(8.0f * s, (size.x - titleSz.x) * 0.5f))
-                                 : textLeft;
+                                 ? (p0.x + std::max(4.0f, (size.x - titleSz.x) * 0.5f))
+                                 : (textLeft + std::max(0.0f, (availW - titleSz.x) * 0.5f));
             const float ty = p0.y + (h - titleSz.y) * 0.5f;
             if (style != PillStyle::AquaWhite && style != PillStyle::Muted && !disabled) {
-                dl->AddText(font, titleSize, ImVec2(tx, ty + 1.5f * s), IM_COL32(8, 52, 96, 120), title);
+                dl->AddText(font, titleSize, ImVec2(tx, ty + 1.5f * s), IM_COL32(8, 52, 96, 130), title);
             }
             dl->AddText(font, titleSize, ImVec2(tx, ty), titleCol, title);
         }
@@ -3935,14 +4019,21 @@ bool DrawWuhuGlossPill(ImDrawList* dl, ImFont* font, const char* id, ImVec2 pos,
 float DrawWuhuBadge(ImDrawList* dl, ImFont* font, ImVec2 pos, const char* text,
                     ImU32 bgTop, ImU32 bgBot, ImU32 textCol, float fontSize, float s) {
     const ImVec2 ts = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
-    const float padX = 9.0f * s;
-    const float padY = 3.5f * s;
-    const ImVec2 p1(pos.x + ts.x + padX * 2.0f, pos.y + ts.y + padY * 2.0f);
-    const float rounding = (p1.y - pos.y) * 0.5f;
+    const float padX = std::max(9.0f, 11.0f * s);
+    const float padY = std::max(3.5f, 4.5f * s);
+    const float w = ts.x + padX * 2.0f;
+    const float h = ts.y + padY * 2.0f;
+    const ImVec2 p1(pos.x + w, pos.y + h);
+    const float rounding = h * 0.5f;
     AddRoundedRectGradientV(dl, pos, p1, rounding, bgTop, bgTop, bgBot);
-    dl->AddRect(pos, p1, IM_COL32(255, 255, 255, 210), rounding, 0, std::max(1.0f, 1.4f * s));
-    dl->AddText(font, fontSize, ImVec2(pos.x + padX, pos.y + padY), textCol, text);
-    return p1.x - pos.x;
+    // Subtle top specular highlight on badges too
+    AddRoundedRectGradientV(dl, ImVec2(pos.x + 2.0f, pos.y + 1.5f),
+                            ImVec2(p1.x - 2.0f, pos.y + h * 0.48f), rounding * 0.8f,
+                            IM_COL32(255, 255, 255, 135), IM_COL32(255, 255, 255, 45),
+                            IM_COL32(255, 255, 255, 0), ImDrawFlags_RoundCornersTop);
+    dl->AddRect(pos, p1, IM_COL32(255, 255, 255, 230), rounding, 0, std::max(1.2f, 1.6f * s));
+    dl->AddText(font, fontSize, ImVec2(pos.x + (w - ts.x) * 0.5f, pos.y + (h - ts.y) * 0.5f), textCol, text);
+    return w;
 }
 
 const char* PlatformLabel(mkw::netplay::PlatformKind kind) noexcept {
@@ -4211,48 +4302,45 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         DrawBackdrop(dl, vpPos, vpSize, nowSec);
     }
 
-    // Floating Frosted-Aqua Glass Main Panel (~96% of 1440x1080 VR panel with 18px drop-shadow margin)
-    const float marginX = isVrPanel ? 18.0f : std::max(14.0f, vpSize.x * 0.032f);
-    const float marginY = isVrPanel ? 18.0f : std::max(12.0f, vpSize.y * 0.032f);
+    // Floating Translucent Frosted-Aqua Glass Board (airy Wii Sports Resort Frutiger-Aero glass:
+    // lets Wuhu Island's turquoise bay, sunlit sky & palm trees breathe softly through the glass).
+    const float marginX = isVrPanel ? 20.0f : std::max(24.0f, vpSize.x * 0.048f);
+    const float marginY = isVrPanel ? 20.0f : std::max(18.0f, vpSize.y * 0.044f);
     const ImVec2 panelPos(vpPos.x + marginX, vpPos.y + marginY);
     const ImVec2 panelSize(vpSize.x - marginX * 2.0f, vpSize.y - marginY * 2.0f);
     const ImVec2 panelEnd(panelPos.x + panelSize.x, panelPos.y + panelSize.y);
-    const float panelRounding = 22.0f * s;
+    const float panelRounding = 28.0f * s;
 
-    AddSoftDropShadow(dl, panelPos, panelEnd, panelRounding, s * (isVrPanel ? 1.15f : 1.4f));
-    AddRoundedRectGradientV(dl, panelPos, panelEnd, panelRounding,
-                            IM_COL32(242, 252, 255, isVrPanel ? 236 : 228),
-                            isVrPanel ? IM_COL32(235, 249, 255, 232) : kFrostedGlassBg,
-                            IM_COL32(210, 240, 252, isVrPanel ? 232 : 224));
-    // Soft top glass sheen across main board
-    AddRoundedRectGradientV(dl, ImVec2(panelPos.x + 3.0f * s, panelPos.y + 3.0f * s),
-                            ImVec2(panelEnd.x - 3.0f * s, panelPos.y + panelSize.y * 0.16f),
-                            panelRounding - 2.0f * s,
-                            IM_COL32(255, 255, 255, 130),
-                            IM_COL32(255, 255, 255, 45),
-                            IM_COL32(255, 255, 255, 0),
-                            ImDrawFlags_RoundCornersTop);
-    dl->AddRect(panelPos, panelEnd, kWhite, panelRounding, 0, std::max(2.5f, 3.5f * s));
-    dl->AddRect(ImVec2(panelPos.x + 2.5f * s, panelPos.y + 2.5f * s),
-                ImVec2(panelEnd.x - 2.5f * s, panelEnd.y - 2.5f * s),
-                IM_COL32(94, 205, 245, 210), panelRounding - 2.0f * s, 0, 1.5f * s);
+    AddSoftDropShadow(dl, panelPos, panelEnd, panelRounding, s * (isVrPanel ? 1.3f : 1.6f));
+    AddAeroLiquidGlassRect(dl, panelPos, panelEnd, panelRounding,
+                           IM_COL32(236, 250, 255, isVrPanel ? 206 : 164),
+                           IM_COL32(214, 243, 255, isVrPanel ? 196 : 148),
+                           IM_COL32(184, 232, 252, isVrPanel ? 198 : 152),
+                           IM_COL32(214, 246, 255, isVrPanel ? 208 : 168));
+    // Luminous top glass highlight band + subtle lower caustic reflection
+    AddAeroSpecularOverlay(dl, panelPos, panelEnd, panelRounding, 118, 56, s * 1.15f);
+    // Double white candy shell + crisp aqua glass edge
+    dl->AddRect(panelPos, panelEnd, IM_COL32(255, 255, 255, 246), panelRounding, 0, std::max(3.0f, 3.8f * s));
+    dl->AddRect(ImVec2(panelPos.x + 3.0f * s, panelPos.y + 3.0f * s),
+                ImVec2(panelEnd.x - 3.0f * s, panelEnd.y - 3.0f * s),
+                IM_COL32(110, 214, 250, 200), panelRounding - 2.5f * s, 0, std::max(1.2f, 1.5f * s));
 
-    const float pad = 16.0f * s;
+    const float pad = 20.0f * s;
     const float innerX = panelPos.x + pad;
     const float innerW = panelSize.x - pad * 2.0f;
     const bool blockBgInput = st.configModalOpen;
 
     // ------------------------------------------------------------------------
-    // 1. HEADER BAR
+    // 1. HEADER BAR (airy, clean, zero clipped labels)
     // ------------------------------------------------------------------------
-    const float headerH = isVrPanel ? std::clamp(panelSize.y * 0.105f, 64.0f, 98.0f)
-                                    : std::clamp(panelSize.y * 0.125f, 44.0f, 82.0f);
+    const float headerH = isVrPanel ? std::clamp(panelSize.y * 0.115f, 72.0f, 108.0f)
+                                    : std::clamp(panelSize.y * 0.130f, 52.0f, 88.0f);
     const float headerY = panelPos.y + pad * 0.72f;
     float badgeX = innerX;
     if (g_wuhuEmblemTexture != 0 && g_wuhuEmblemWidth > 0 && g_wuhuEmblemHeight > 0) {
         const float aspect = static_cast<float>(g_wuhuEmblemWidth) / static_cast<float>(g_wuhuEmblemHeight);
-        const float maxEmbH = headerH * 1.06f;
-        const float maxEmbW = innerW * 0.36f;
+        const float maxEmbH = headerH * 1.08f;
+        const float maxEmbW = innerW * 0.34f;
         float embH = maxEmbH;
         float embW = embH * aspect;
         if (embW > maxEmbW) {
@@ -4263,7 +4351,7 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         const ImVec2 e1(e0.x + embW, e0.y + embH);
         dl->AddImage(g_wuhuEmblemTexture, e0, e1, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
                      IM_COL32(255, 255, 255, 255));
-        badgeX = e1.x + 12.0f * s;
+        badgeX = e1.x + 14.0f * s;
     } else {
         const float logoFontSize = std::clamp(headerH * 0.56f, 18.0f, isVrPanel ? 48.0f : 38.0f);
         const char* kLogo = "ViiSports Resort VR";
@@ -4271,105 +4359,122 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         const float logoY = headerY + (headerH - logoSz.y) * 0.5f;
         DrawOutlinedTitle(dl, font, logoFontSize, ImVec2(innerX, logoY),
                           kResortBlue, kWhite, IM_COL32(11, 102, 212, 85), kLogo, std::max(1.5f, 2.2f * s));
-        badgeX = innerX + logoSz.x + 12.0f * s;
+        badgeX = innerX + logoSz.x + 14.0f * s;
     }
 
-    const float badgeFontSize = std::max(11.0f, 13.5f * s);
-    const float badgeY = headerY + (headerH - (badgeFontSize + 8.0f * s)) * 0.5f;
-    DrawWuhuBadge(dl, font, ImVec2(badgeX, badgeY), "MULTIJUGADOR",
-                  kHeroTop, kHeroBot, kWhite, badgeFontSize, s);
+    const float badgeFontSize = std::max(12.5f, 15.5f * s);
+    const ImVec2 mpBadgeTs = font->CalcTextSizeA(badgeFontSize, FLT_MAX, 0.0f, "MULTIJUGADOR");
+    const float mpBadgeH = mpBadgeTs.y + std::max(3.5f, 4.5f * s) * 2.0f;
+    const float badgeY = headerY + (headerH - mpBadgeH) * 0.5f;
+    const float mpBadgeW = DrawWuhuBadge(dl, font, ImVec2(badgeX, badgeY), "MULTIJUGADOR",
+                                         kHeroTop, kHeroBot, kWhite, badgeFontSize, s);
 
-    // Right side of header: Exit, Config/Puertos, Device/LAN status pill
-    const float hdrBtnH = std::clamp(headerH * 0.72f, 30.0f, isVrPanel ? 58.0f : 48.0f);
+    // Right side of header: concise, optically balanced pills (NEVER clipped!)
+    const float hdrBtnH = std::clamp(headerH * 0.68f, 34.0f, isVrPanel ? 62.0f : 50.0f);
     const float hdrBtnY = headerY + (headerH - hdrBtnH) * 0.5f;
-    const float exitW = std::max(72.0f, 92.0f * s);
-    const float cfgLabelW =
-        font->CalcTextSizeA(std::clamp(hdrBtnH * 0.42f, 13.0f, 34.0f), FLT_MAX, 0.0f, "Config / Puertos").x;
-    const float cfgW = std::max(168.0f, std::max(198.0f * s, cfgLabelW + hdrBtnH + 34.0f * s));
+    const float hdrTitleIdeal = std::clamp(hdrBtnH * 0.43f, 12.5f, 28.0f * s);
+    const float exitLabelW = font->CalcTextSizeA(hdrTitleIdeal, FLT_MAX, 0.0f, "Salir").x;
+    const float exitW = std::max(84.0f, exitLabelW + 38.0f * s);
+    const float cfgLabelW = font->CalcTextSizeA(hdrTitleIdeal, FLT_MAX, 0.0f, "Ajustes").x;
+    const float cfgW = std::max(126.0f, hdrBtnH + cfgLabelW + 38.0f * s);
     const float exitX = innerX + innerW - exitW;
-    const float cfgX = exitX - 8.0f * s - cfgW;
+    const float cfgX = exitX - 10.0f * s - cfgW;
 
     if (DrawWuhuGlossPill(dl, font, "##HdrExit", ImVec2(exitX, hdrBtnY), ImVec2(exitW, hdrBtnH),
                           "Salir", nullptr, MedallionIcon::None, PillStyle::Coral,
-                          false, false, blockBgInput, s * 0.85f)) {
+                          false, false, blockBgInput, s * 0.88f)) {
         st.pendingAction = LobbyAction::Quit;
     }
     if (DrawWuhuGlossPill(dl, font, "##HdrCfg", ImVec2(cfgX, hdrBtnY), ImVec2(cfgW, hdrBtnH),
-                          "Config / Puertos", nullptr, MedallionIcon::Gear, PillStyle::AquaWhite,
-                          st.configModalOpen, st.inHandshake, blockBgInput, s * 0.82f)) {
+                          "Ajustes", nullptr, MedallionIcon::Gear, PillStyle::AquaWhite,
+                          st.configModalOpen, st.inHandshake, blockBgInput, s * 0.88f)) {
         st.configModalOpen = !st.configModalOpen;
         st.modalFeedback.clear();
     }
 
-    // Live device / LAN badge (drawn if there's clean room)
+    // Live device / LAN glass status capsule (shown whenever there's clean breathing room)
     const char* deviceStatus =
         mkw::netplay::LocalPlatformKind() == mkw::netplay::PlatformKind::Quest
-            ? "Quest | LAN Activa"
-            : "PC VR | LAN Activa";
-    const float devFont = std::max(11.0f, 13.5f * s);
+            ? "Quest · LAN"
+            : "PC VR · LAN";
+    const float devFont = std::max(12.5f, 15.0f * s);
     const ImVec2 devTextSz = font->CalcTextSizeA(devFont, FLT_MAX, 0.0f, deviceStatus);
-    const float devPillW = devTextSz.x + 34.0f * s;
+    const float devPillW = devTextSz.x + 42.0f * s;
     const float devPillH = hdrBtnH * 0.86f;
-    const float devX = cfgX - 10.0f * s - devPillW;
-    if (devX > badgeX + 125.0f * s) {
+    const float devX = cfgX - 12.0f * s - devPillW;
+    if (devX > badgeX + mpBadgeW + 18.0f * s) {
         const ImVec2 d0(devX, headerY + (headerH - devPillH) * 0.5f);
         const ImVec2 d1(d0.x + devPillW, d0.y + devPillH);
-        AddRoundedRectGradientV(dl, d0, d1, devPillH * 0.5f, kWhite, kPillTop, kPillMid);
-        dl->AddRect(d0, d1, kAquaRim, devPillH * 0.5f, 0, 1.5f);
+        AddSoftDropShadow(dl, d0, d1, devPillH * 0.5f, s * 0.6f);
+        AddAeroLiquidGlassRect(dl, d0, d1, devPillH * 0.5f,
+                               IM_COL32(252, 255, 255, 224), IM_COL32(226, 246, 255, 212),
+                               IM_COL32(194, 234, 252, 216), IM_COL32(236, 252, 255, 224));
+        AddAeroSpecularOverlay(dl, d0, d1, devPillH * 0.5f, 155, 65, s * 0.6f);
+        dl->AddRect(d0, d1, kWhite, devPillH * 0.5f, 0, std::max(1.8f, 2.2f * s));
         const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(nowSec) * 3.5f);
-        const ImVec2 led(d0.x + 14.0f * s, (d0.y + d1.y) * 0.5f);
-        dl->AddCircleFilled(led, 6.5f * s, IM_COL32(36, 201, 122, static_cast<int>(65 + 70 * pulse)));
-        dl->AddCircleFilled(led, 4.0f * s, kEmerald);
-        dl->AddText(font, devFont, ImVec2(led.x + 10.0f * s, d0.y + (devPillH - devTextSz.y) * 0.5f),
+        const ImVec2 led(d0.x + 17.0f * s, (d0.y + d1.y) * 0.5f);
+        dl->AddCircleFilled(led, 7.2f * s, IM_COL32(36, 201, 122, static_cast<int>(70 + 75 * pulse)));
+        dl->AddCircleFilled(led, 4.4f * s, kEmerald);
+        dl->AddCircleFilled(ImVec2(led.x - 1.2f * s, led.y - 1.3f * s), 1.5f * s, IM_COL32(255, 255, 255, 225));
+        const float txtAreaX = led.x + 10.0f * s;
+        const float txtAreaW = (d1.x - 12.0f * s) - txtAreaX;
+        dl->AddText(font, devFont,
+                    ImVec2(txtAreaX + std::max(0.0f, (txtAreaW - devTextSz.x) * 0.5f),
+                           d0.y + (devPillH - devTextSz.y) * 0.5f),
                     kTextNavy, deviceStatus);
     }
 
     const float headerBottomY = headerY + headerH + 6.0f * s;
-    dl->AddLine(ImVec2(innerX, headerBottomY), ImVec2(innerX + innerW, headerBottomY),
-                IM_COL32(94, 205, 245, 165), 1.5f);
 
     // Query live network discovery snapshot once per frame
     const auto rooms = mkw::netplay::GetDiscoveredRooms();
     const auto channels = mkw::netplay::GetChannelStatuses();
 
     // ------------------------------------------------------------------------
-    // 3. BOTTOM 10-CHANNEL NATIVE GLOSSY DIAL (reserved first so middle fits cleanly)
+    // 3. BOTTOM 10-CHANNEL NATIVE GLOSSY GLASS DOCK (balanced proportions!)
     // ------------------------------------------------------------------------
-    const float dialH = isVrPanel ? std::clamp(panelSize.y * 0.172f, 158.0f, 185.0f)
-                                  : std::clamp(panelSize.y * 0.225f, 92.0f, 175.0f);
+    const float dialH = isVrPanel ? std::clamp(panelSize.y * 0.175f, 154.0f, 184.0f)
+                                  : std::clamp(panelSize.y * 0.205f, 100.0f, 156.0f);
     const float dialY = panelEnd.y - pad * 0.85f - dialH;
     const ImVec2 dial0(innerX, dialY);
     const ImVec2 dial1(innerX + innerW, dialY + dialH);
-    const float dialRounding = 14.0f * s;
+    const float dialRounding = 20.0f * s;
 
-    AddRoundedRectGradientV(dl, dial0, dial1, dialRounding,
-                            IM_COL32(250, 254, 255, 232),
-                            IM_COL32(236, 249, 255, 232),
-                            IM_COL32(216, 242, 255, 232));
-    dl->AddRect(dial0, dial1, kWhite, dialRounding, 0, 2.0f * s);
-    dl->AddRect(ImVec2(dial0.x + 1.5f, dial0.y + 1.5f), ImVec2(dial1.x - 1.5f, dial1.y - 1.5f),
-                IM_COL32(94, 205, 245, 175), dialRounding - 1.5f, 0, 1.0f);
+    AddSoftDropShadow(dl, dial0, dial1, dialRounding, s * 0.8f);
+    AddAeroLiquidGlassRect(dl, dial0, dial1, dialRounding,
+                           IM_COL32(246, 253, 255, isVrPanel ? 204 : 184),
+                           IM_COL32(228, 247, 255, isVrPanel ? 196 : 174),
+                           IM_COL32(204, 238, 252, isVrPanel ? 200 : 178),
+                           IM_COL32(232, 250, 255, isVrPanel ? 208 : 188));
+    AddAeroSpecularOverlay(dl, dial0, dial1, dialRounding, 92, 42, s * 0.8f);
+    dl->AddRect(dial0, dial1, IM_COL32(255, 255, 255, 242), dialRounding, 0, std::max(2.2f, 2.8f * s));
+    dl->AddRect(ImVec2(dial0.x + 2.0f, dial0.y + 2.0f), ImVec2(dial1.x - 2.0f, dial1.y - 2.0f),
+                IM_COL32(94, 205, 245, 175), dialRounding - 2.0f, 0, 1.2f);
 
-    const float dialPad = 10.0f * s;
-    const float dialHdrH = std::max(24.0f, 27.0f * s);
-    const float dialHdrFont = std::max(12.5f, 16.0f * s);
-    dl->AddText(font, dialHdrFont, ImVec2(dial0.x + dialPad, dial0.y + dialPad * 0.65f),
-                kTextHeaderCyan, "Canales 1 - 10 | Estado y Ping Rapido");
+    const float dialPad = 12.0f * s;
+    const float smallBtnH = std::max(26.0f, 30.0f * s);
+    const float dialHdrH = smallBtnH + 4.0f * s;
+    const float dialHdrFont = std::max(13.5f, 17.5f * s);
+    const char* kDialHdr = "Canales 1 - 10";
+    const ImVec2 dialHdrSz = font->CalcTextSizeA(dialHdrFont, FLT_MAX, 0.0f, kDialHdr);
+    const float smallBtnY = dial0.y + dialPad * 0.52f;
+    dl->AddText(font, dialHdrFont,
+                ImVec2(dial0.x + dialPad + 2.0f * s, smallBtnY + (smallBtnH - dialHdrSz.y) * 0.5f),
+                kResortBlue, kDialHdr);
 
-    // Right controls in dial header: [Quick Join Waiting Channel CTA] + [Ping] + [Custom badge]
-    const float smallBtnH = std::max(24.0f, 27.0f * s);
-    const float smallBtnY = dial0.y + dialPad * 0.42f;
+    // Right controls in dial header: exact measured widths so text never clips!
     char customBadgeText[32];
     if (st.useCustomPorts) {
         std::snprintf(customBadgeText, sizeof(customBadgeText), "Custom :%d", st.customLocalPort);
     } else {
-        std::snprintf(customBadgeText, sizeof(customBadgeText), "CH %d :%u", st.selectedChannel + 1,
+        std::snprintf(customBadgeText, sizeof(customBadgeText), "CH %d · :%u", st.selectedChannel + 1,
                       static_cast<unsigned>(mkw::netplay::ChannelHostPort(static_cast<uint32_t>(st.selectedChannel))));
     }
-    const float customW = std::max(84.0f, 108.0f * s);
-    const float pingW = std::max(64.0f, 80.0f * s);
+    const float smallBtnIdealFont = std::clamp(smallBtnH * 0.43f, 11.5f, 20.0f * s);
+    const float customW = std::max(98.0f, font->CalcTextSizeA(smallBtnIdealFont, FLT_MAX, 0.0f, customBadgeText).x + 28.0f * s);
+    const float pingW = std::max(78.0f, smallBtnH + font->CalcTextSizeA(smallBtnIdealFont, FLT_MAX, 0.0f, "Ping").x + 24.0f * s);
     const float customX = dial1.x - dialPad - customW;
-    const float pingX = customX - 6.0f * s - pingW;
+    const float pingX = customX - 8.0f * s - pingW;
 
     if (DrawWuhuGlossPill(dl, font, "##DialCustomBadge", ImVec2(customX, smallBtnY),
                           ImVec2(customW, smallBtnH), customBadgeText, nullptr, MedallionIcon::None,
@@ -4392,8 +4497,8 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         if (selCh.state == mkw::netplay::RoomState::Waiting && selCh.compatible &&
             selCh.current_players < selCh.max_players && !selCh.host_ip.empty()) {
             char joinChLabel[48];
-            std::snprintf(joinChLabel, sizeof(joinChLabel), "Unirse a CH %d", st.selectedChannel + 1);
-            const float joinCtaW = std::max(106.0f, 134.0f * s);
+            std::snprintf(joinChLabel, sizeof(joinChLabel), "Unirse CH %d", st.selectedChannel + 1);
+            const float joinCtaW = std::max(122.0f, smallBtnH + font->CalcTextSizeA(smallBtnIdealFont, FLT_MAX, 0.0f, joinChLabel).x + 28.0f * s);
             const float joinCtaX = pingX - 8.0f * s - joinCtaW;
             if (DrawWuhuGlossPill(dl, font, "##DialQuickJoin", ImVec2(joinCtaX, smallBtnY),
                                   ImVec2(joinCtaW, smallBtnH), joinChLabel, nullptr, MedallionIcon::Join,
@@ -4416,11 +4521,11 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         }
     }
 
-    // 10 glossy channel pills in a crisp 10-column horizontal strip
-    const float stripY = dial0.y + dialPad * 0.6f + dialHdrH + 4.0f * s;
-    const float stripH = std::max(38.0f, (dial1.y - dialPad * 0.75f) - stripY);
+    // 10 true Frutiger-Aero liquid-glass channel tiles
+    const float stripY = smallBtnY + dialHdrH + 3.0f * s;
+    const float stripH = std::max(46.0f, (dial1.y - dialPad * 0.75f) - stripY);
     const float stripW = (dial1.x - dial0.x) - dialPad * 2.0f;
-    const float chGap = std::max(3.5f, 6.0f * s);
+    const float chGap = std::max(5.0f, 8.0f * s);
     const float chW = (stripW - chGap * static_cast<float>(mkw::netplay::kChannelCount - 1u)) /
                       static_cast<float>(mkw::netplay::kChannelCount);
 
@@ -4440,116 +4545,123 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
             chHovered = ImGui::IsItemHovered();
         }
 
-        // Visual state colors
-        ImU32 topC = IM_COL32(236, 255, 246, 255);
-        ImU32 midC = IM_COL32(194, 247, 222, 255);
-        ImU32 botC = IM_COL32(132, 232, 186, 255);
+        // Rich 4-stop glossy liquid-glass colors per state
+        ImU32 topC = IM_COL32(226, 255, 240, 232);
+        ImU32 midC = IM_COL32(142, 240, 194, 232);
+        ImU32 deepC = IM_COL32(66, 208, 144, 240);
+        ImU32 bounceC = IM_COL32(174, 250, 214, 236);
         ImU32 dotC = kEmerald;
-        ImU32 txtC = IM_COL32(18, 76, 52, 255);
+        ImU32 txtC = IM_COL32(12, 68, 44, 255);
         char line2[28];
 
         if (!ch.compatible || ch.state == mkw::netplay::RoomState::BuildMismatch) {
-            topC = IM_COL32(255, 238, 238, 255);
-            midC = IM_COL32(255, 200, 200, 255);
-            botC = IM_COL32(242, 146, 146, 255);
+            topC = IM_COL32(255, 224, 224, 236);
+            midC = IM_COL32(250, 168, 168, 236);
+            deepC = IM_COL32(226, 98, 102, 244);
+            bounceC = IM_COL32(255, 194, 194, 238);
             dotC = kCoral;
-            txtC = IM_COL32(126, 28, 28, 255);
+            txtC = IM_COL32(112, 20, 24, 255);
             std::snprintf(line2, sizeof(line2), "Build !=");
         } else if (ch.state == mkw::netplay::RoomState::LocalPortBusy) {
-            topC = IM_COL32(255, 238, 238, 255);
-            midC = IM_COL32(255, 200, 200, 255);
-            botC = IM_COL32(242, 146, 146, 255);
+            topC = IM_COL32(255, 224, 224, 236);
+            midC = IM_COL32(250, 168, 168, 236);
+            deepC = IM_COL32(226, 98, 102, 244);
+            bounceC = IM_COL32(255, 194, 194, 238);
             dotC = kCoral;
-            txtC = IM_COL32(126, 28, 28, 255);
+            txtC = IM_COL32(112, 20, 24, 255);
             std::snprintf(line2, sizeof(line2), "Ocupado");
         } else if (ch.state == mkw::netplay::RoomState::Waiting) {
-            topC = IM_COL32(226, 247, 255, 255);
-            midC = IM_COL32(146, 220, 255, 255);
-            botC = IM_COL32(68, 184, 250, 255);
+            topC = IM_COL32(168, 236, 255, 240);
+            midC = IM_COL32(72, 196, 252, 242);
+            deepC = IM_COL32(12, 138, 226, 248);
+            bounceC = IM_COL32(124, 224, 255, 244);
             dotC = kResortBlue;
-            txtC = IM_COL32(12, 54, 96, 255);
+            txtC = kWhite;
             const unsigned maxP = ch.max_players > 0 ? ch.max_players : 2u;
             if (ch.ping_ms > 0) {
-                std::snprintf(line2, sizeof(line2), "%u/%u \xC2\xB7 %ums", ch.current_players, maxP, ch.ping_ms);
+                std::snprintf(line2, sizeof(line2), "%u/%u · %ums", ch.current_players, maxP, ch.ping_ms);
             } else {
                 std::snprintf(line2, sizeof(line2), "%u/%u Esp.", ch.current_players, maxP);
             }
         } else if (ch.state == mkw::netplay::RoomState::InMatch) {
-            topC = IM_COL32(255, 248, 228, 255);
-            midC = IM_COL32(255, 224, 160, 255);
-            botC = IM_COL32(248, 192, 92, 255);
+            topC = IM_COL32(255, 242, 206, 236);
+            midC = IM_COL32(255, 210, 118, 238);
+            deepC = IM_COL32(236, 158, 42, 244);
+            bounceC = IM_COL32(255, 230, 168, 240);
             dotC = kAmber;
-            txtC = IM_COL32(106, 64, 12, 255);
+            txtC = IM_COL32(96, 54, 8, 255);
             std::snprintf(line2, sizeof(line2), "En Juego");
         } else {
             std::snprintf(line2, sizeof(line2), "Libre");
         }
 
-        const float lift = (chHovered && !st.inHandshake) ? -2.0f * s : 0.0f;
+        const float lift = (chHovered && !st.inHandshake) ? -2.5f * s : 0.0f;
         const ImVec2 p0(c0.x, c0.y + lift);
         const ImVec2 p1(c1.x, c1.y + lift);
-        const float chRound = std::min(12.0f * s, stripH * 0.34f);
+        const float chRound = std::min(15.0f * s, stripH * 0.34f);
 
-        dl->AddRectFilled(ImVec2(p0.x, p0.y + 2.5f * s), ImVec2(p1.x, p1.y + 3.5f * s),
-                          IM_COL32(12, 74, 130, 36), chRound);
+        AddSoftDropShadow(dl, p0, p1, chRound, s * 0.65f);
         if (isSelected || chHovered) {
-            dl->AddRect(ImVec2(p0.x - 2.5f * s, p0.y - 2.5f * s),
-                        ImVec2(p1.x + 2.5f * s, p1.y + 2.5f * s),
-                        isSelected ? kSelectedOrange : IM_COL32(255, 155, 26, 175),
-                        chRound + 2.5f * s, 0, isSelected ? 2.8f * s : 1.8f * s);
+            dl->AddRect(ImVec2(p0.x - 4.0f * s, p0.y - 4.0f * s),
+                        ImVec2(p1.x + 4.0f * s, p1.y + 4.0f * s),
+                        IM_COL32(255, 168, 42, isSelected ? 135 : 95),
+                        chRound + 4.0f * s, 0, 4.5f * s);
+            dl->AddRect(ImVec2(p0.x - 2.0f * s, p0.y - 2.0f * s),
+                        ImVec2(p1.x + 2.0f * s, p1.y + 2.0f * s),
+                        kSelectedOrange, chRound + 2.0f * s, 0, isSelected ? 2.6f * s : 1.8f * s);
         }
-        AddRoundedRectGradientV(dl, p0, p1, chRound, topC, midC, botC);
-        AddRoundedRectGradientV(dl, ImVec2(p0.x + 2.0f, p0.y + 2.0f),
-                                ImVec2(p1.x - 2.0f, p0.y + stripH * 0.46f),
-                                chRound * 0.8f,
-                                IM_COL32(255, 255, 255, 185), IM_COL32(255, 255, 255, 75),
-                                IM_COL32(255, 255, 255, 12), ImDrawFlags_RoundCornersTop);
-        dl->AddRect(p0, p1, kWhite, chRound, 0, std::max(1.5f, 2.0f * s));
+        AddAeroLiquidGlassRect(dl, p0, p1, chRound, topC, midC, deepC, bounceC);
+        AddAeroSpecularOverlay(dl, p0, p1, chRound, 195, 110, s * 0.72f);
+        dl->AddRect(p0, p1, kWhite, chRound, 0, std::max(2.0f, 2.5f * s));
 
         char chTitle[12];
         std::snprintf(chTitle, sizeof(chTitle), "CH %u", i + 1u);
-        float chTitleFont = isVrPanel ? std::clamp(stripH * 0.25f, 15.0f, 25.0f)
-                                      : std::clamp(stripH * 0.30f, 11.5f, 20.0f);
-        float chSubFont = isVrPanel ? std::clamp(stripH * 0.18f, 12.5f, 18.5f)
-                                    : std::clamp(stripH * 0.22f, 10.0f, 15.0f);
-        const float dotR = isVrPanel ? std::max(4.5f, 4.4f * s) : std::max(3.2f, 3.8f * s);
-        ImVec2 tSz = font->CalcTextSizeA(chTitleFont, FLT_MAX, 0.0f, chTitle);
-        const float maxRow1W = std::max(24.0f, chW - 10.0f);
-        if (dotR * 2.0f + 5.0f * s + tSz.x > maxRow1W) {
-            chTitleFont *= maxRow1W / std::max(1.0f, dotR * 2.0f + 5.0f * s + tSz.x);
-            tSz = font->CalcTextSizeA(chTitleFont, FLT_MAX, 0.0f, chTitle);
-        }
-        ImVec2 sSz = font->CalcTextSizeA(chSubFont, FLT_MAX, 0.0f, line2);
-        const float maxSubW = std::max(24.0f, chW - 14.0f);
-        if (sSz.x > maxSubW) {
-            chSubFont *= maxSubW / std::max(1.0f, sSz.x);
-            sSz = font->CalcTextSizeA(chSubFont, FLT_MAX, 0.0f, line2);
-        }
+        const float idealTitle = isVrPanel ? std::clamp(stripH * 0.27f, 15.0f, 26.0f)
+                                           : std::clamp(stripH * 0.31f, 12.0f, 20.0f);
+        const float idealSub = isVrPanel ? std::clamp(stripH * 0.19f, 12.5f, 18.0f)
+                                         : std::clamp(stripH * 0.22f, 10.5f, 14.5f);
+        const float dotR = isVrPanel ? std::max(4.4f, 4.2f * s) : std::max(3.2f, 3.6f * s);
+        const float dotGap = 5.0f * s;
+        const float maxTitleW = std::max(18.0f, chW - 12.0f - dotR * 2.0f - dotGap);
+        const float chTitleFont = FitFontSize(font, chTitle, maxTitleW, idealTitle, 10.0f);
+        const ImVec2 tSz = font->CalcTextSizeA(chTitleFont, FLT_MAX, 0.0f, chTitle);
+
+        const float pillMaxW = std::max(22.0f, chW - 12.0f);
+        const float pillPadX = std::max(6.0f, 8.0f * s);
+        const float chSubFont = FitFontSize(font, line2, std::max(14.0f, pillMaxW - pillPadX * 2.0f), idealSub, 9.0f);
+        const ImVec2 sSz = font->CalcTextSizeA(chSubFont, FLT_MAX, 0.0f, line2);
 
         dl->PushClipRect(ImVec2(p0.x + 2.0f, p0.y + 2.0f), ImVec2(p1.x - 2.0f, p1.y - 2.0f), true);
-        const float row1W = dotR * 2.0f + 5.0f * s + tSz.x;
-        const float row1X = p0.x + std::max(4.0f, (chW - row1W) * 0.5f);
-        const float row1Y = p0.y + stripH * 0.14f;
-        const ImVec2 dotCPos(row1X + dotR, row1Y + tSz.y * 0.5f);
-        const ImU32 dotGlowCol = (dotC & 0x00FFFFFFu) | (105u << 24);
-        dl->AddCircleFilled(dotCPos, dotR * 1.85f, dotGlowCol, 16);
-        dl->AddCircleFilled(dotCPos, dotR, dotC, 14);
-        dl->AddCircleFilled(ImVec2(dotCPos.x - dotR * 0.25f, dotCPos.y - dotR * 0.28f),
-                            std::max(1.0f, dotR * 0.32f), IM_COL32(255, 255, 255, 210), 8);
-        dl->AddText(font, chTitleFont, ImVec2(row1X + dotR * 2.0f + 5.0f * s, row1Y), txtC, chTitle);
 
-        // Crisp glowing status pill inside the lower half of each channel tile
-        const float pillPadX = std::max(5.0f, 7.0f * s);
-        const float pillPadY = std::max(2.0f, 3.0f * s);
-        const float stPillW = std::min(chW - 8.0f, sSz.x + pillPadX * 2.0f);
-        const float stPillH = std::min(stripH * 0.42f, sSz.y + pillPadY * 2.0f);
-        const ImVec2 sp0(p0.x + (chW - stPillW) * 0.5f, p0.y + stripH * 0.53f);
+        // Mathematically centered 2-row stack inside the tile
+        const float stPillW = std::min(pillMaxW, sSz.x + pillPadX * 2.0f);
+        const float stPillH = std::min(stripH * 0.38f, sSz.y + std::max(4.0f, 6.0f * s));
+        const float rowGap = std::max(4.0f, stripH * 0.09f);
+        const float stackH = tSz.y + rowGap + stPillH;
+        const float stackY = p0.y + (stripH - stackH) * 0.5f;
+
+        const float row1W = dotR * 2.0f + dotGap + tSz.x;
+        const float row1X = p0.x + (chW - row1W) * 0.5f;
+        const ImVec2 dotCPos(row1X + dotR, stackY + tSz.y * 0.5f);
+        dl->AddCircleFilled(dotCPos, dotR * 1.85f, (dotC & 0x00FFFFFFu) | (115u << 24), 16);
+        dl->AddCircleFilled(dotCPos, dotR, (txtC == kWhite) ? kWhite : dotC, 14);
+        dl->AddCircleFilled(ImVec2(dotCPos.x - dotR * 0.25f, dotCPos.y - dotR * 0.28f),
+                            std::max(1.0f, dotR * 0.34f), IM_COL32(255, 255, 255, 225), 8);
+        if (txtC == kWhite) {
+            dl->AddText(font, chTitleFont, ImVec2(row1X + dotR * 2.0f + dotGap, stackY + 1.2f * s),
+                        IM_COL32(8, 52, 96, 130), chTitle);
+        }
+        dl->AddText(font, chTitleFont, ImVec2(row1X + dotR * 2.0f + dotGap, stackY), txtC, chTitle);
+
+        // Centered glossy white inner status badge
+        const ImVec2 sp0(p0.x + (chW - stPillW) * 0.5f, stackY + tSz.y + rowGap);
         const ImVec2 sp1(sp0.x + stPillW, sp0.y + stPillH);
-        dl->AddRectFilled(sp0, sp1, IM_COL32(255, 255, 255, 195), stPillH * 0.5f);
-        dl->AddRect(sp0, sp1, (dotC & 0x00FFFFFFu) | (180u << 24), stPillH * 0.5f, 0, std::max(1.0f, 1.3f * s));
+        dl->AddRectFilled(sp0, sp1, IM_COL32(255, 255, 255, 226), stPillH * 0.5f);
+        dl->AddRect(sp0, sp1, (dotC & 0x00FFFFFFu) | (175u << 24), stPillH * 0.5f, 0, std::max(1.0f, 1.3f * s));
+        const ImU32 badgeTxtC = (txtC == kWhite) ? kResortBlue : txtC;
         dl->AddText(font, chSubFont,
                     ImVec2(sp0.x + (stPillW - sSz.x) * 0.5f, sp0.y + (stPillH - sSz.y) * 0.5f),
-                    txtC, line2);
+                    badgeTxtC, line2);
         dl->PopClipRect();
 
         if (chClicked) {
@@ -4704,11 +4816,11 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
             st.pendingAction = LobbyAction::CancelHandshake;
         }
     } else {
-        // Left Action Column (~34% width)
-        const float leftW = innerW * 0.34f;
-        const float colGap = 16.0f * s;
-        const float pillGap = 12.0f * s;
-        const float pillH = std::clamp((midH - pillGap * 2.0f) / 3.0f, 48.0f, isVrPanel ? 168.0f : 128.0f);
+        // Left Action Column (~35% width, generous airy spacing)
+        const float leftW = innerW * 0.35f;
+        const float colGap = 20.0f * s;
+        const float pillGap = 15.0f * s;
+        const float pillH = std::clamp((midH - pillGap * 2.0f) / 3.0f, 54.0f, isVrPanel ? 168.0f : 116.0f);
         const float totalPillsH = pillH * 3.0f + pillGap * 2.0f;
         const float leftStartY = midTopY + std::max(0.0f, (midH - totalPillsH) * 0.5f);
 
@@ -4719,83 +4831,85 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
             st.pendingAction = LobbyAction::Solo;
         }
 
-        // 2. Crear Sala (Hero Sky-Blue)
+        // 2. Crear Sala (Hero Sky-Blue with glowing orange accent)
         char hostSub[64];
         if (st.useCustomPorts) {
-            std::snprintf(hostSub, sizeof(hostSub), "Anfitrion | Puerto :%d (%dP)",
-                          st.customLocalPort, st.playerCount);
+            std::snprintf(hostSub, sizeof(hostSub), "Anfitrion · Puerto :%d", st.customLocalPort);
         } else {
             const uint32_t ch = static_cast<uint32_t>(st.selectedChannel);
-            std::snprintf(hostSub, sizeof(hostSub), "Anfitrion | Canal %u (:%u, %dP)",
-                          ch + 1u, static_cast<unsigned>(mkw::netplay::ChannelHostPort(ch)), st.playerCount);
+            std::snprintf(hostSub, sizeof(hostSub), "Anfitrion · Canal %u · %dP", ch + 1u, st.playerCount);
         }
         if (DrawWuhuGlossPill(dl, font, "##BtnHost", ImVec2(innerX, leftStartY + pillH + pillGap),
                               ImVec2(leftW, pillH), "Crear Sala", hostSub, MedallionIcon::Host,
-                              PillStyle::HeroBlue, false, false, blockBgInput, s)) {
+                              PillStyle::HeroBlue, true, false, blockBgInput, s)) {
             st.pendingAction = LobbyAction::Host;
         }
 
-        // 3. IP / Tailscale y Puertos
+        // 3. IP y Puertos (clean, short, zero crowding)
         char ipSub[64];
         if (!st.remoteIp.empty() && st.remoteIp != "127.0.0.1") {
-            std::snprintf(ipSub, sizeof(ipSub), "Remoto: %s", st.remoteIp.c_str());
+            std::snprintf(ipSub, sizeof(ipSub), "Tailscale · %s", st.remoteIp.c_str());
         } else {
-            std::snprintf(ipSub, sizeof(ipSub), "Conexion Remota / Custom");
+            std::snprintf(ipSub, sizeof(ipSub), "Tailscale · Puerto Custom");
         }
         if (DrawWuhuGlossPill(dl, font, "##BtnIpPorts", ImVec2(innerX, leftStartY + (pillH + pillGap) * 2.0f),
-                              ImVec2(leftW, pillH), "IP / Tailscale y Puertos", ipSub, MedallionIcon::Network,
+                              ImVec2(leftW, pillH), "IP y Puertos", ipSub, MedallionIcon::Network,
                               PillStyle::AquaWhite, st.configModalOpen, false, blockBgInput, s)) {
             st.configModalOpen = true;
             st.modalFeedback.clear();
         }
 
-        // Right Multi-Room Browser (~64% width)
+        // Right Multi-Room Browser (~65% width — airy translucent frosted glass card)
         const float rightX = innerX + leftW + colGap;
         const float rightW = innerW - leftW - colGap;
         const ImVec2 br0(rightX, midTopY);
         const ImVec2 br1(rightX + rightW, midBotY);
-        const float brRound = 16.0f * s;
+        const float brRound = 20.0f * s;
 
-        AddSoftDropShadow(dl, br0, br1, brRound, s);
-        AddRoundedRectGradientV(dl, br0, br1, brRound,
-                                IM_COL32(252, 255, 255, 238),
-                                IM_COL32(238, 250, 255, 236),
-                                IM_COL32(222, 245, 255, 236));
-        dl->AddRect(br0, br1, kWhite, brRound, 0, 2.5f * s);
-        dl->AddRect(ImVec2(br0.x + 2.0f, br0.y + 2.0f), ImVec2(br1.x - 2.0f, br1.y - 2.0f),
-                    IM_COL32(94, 205, 245, 185), brRound - 2.0f, 0, 1.2f);
+        AddSoftDropShadow(dl, br0, br1, brRound, s * 0.9f);
+        AddAeroLiquidGlassRect(dl, br0, br1, brRound,
+                               IM_COL32(250, 254, 255, isVrPanel ? 204 : 184),
+                               IM_COL32(232, 248, 255, isVrPanel ? 196 : 174),
+                               IM_COL32(210, 240, 253, isVrPanel ? 200 : 178),
+                               IM_COL32(236, 251, 255, isVrPanel ? 208 : 188));
+        AddAeroSpecularOverlay(dl, br0, br1, brRound, 96, 40, s * 0.85f);
+        dl->AddRect(br0, br1, IM_COL32(255, 255, 255, 244), brRound, 0, std::max(2.4f, 3.0f * s));
+        dl->AddRect(ImVec2(br0.x + 2.2f, br0.y + 2.2f), ImVec2(br1.x - 2.2f, br1.y - 2.2f),
+                    IM_COL32(94, 205, 245, 175), brRound - 2.2f, 0, 1.2f);
 
-        // Browser header strip
-        const float brHdrH = std::max(34.0f, 44.0f * s);
-        AddRoundedRectGradientV(dl, ImVec2(br0.x + 2.0f, br0.y + 2.0f),
-                                ImVec2(br1.x - 2.0f, br0.y + brHdrH),
-                                brRound - 2.0f,
-                                IM_COL32(255, 255, 255, 230),
-                                IM_COL32(234, 248, 255, 215),
-                                IM_COL32(216, 242, 255, 200),
+        // Browser header strip (airy, centered vertically)
+        const float brHdrH = std::max(40.0f, 50.0f * s);
+        AddRoundedRectGradientV(dl, ImVec2(br0.x + 2.5f, br0.y + 2.5f),
+                                ImVec2(br1.x - 2.5f, br0.y + brHdrH),
+                                brRound - 2.5f,
+                                IM_COL32(255, 255, 255, 185),
+                                IM_COL32(232, 248, 255, 145),
+                                IM_COL32(210, 240, 255, 110),
                                 ImDrawFlags_RoundCornersTop);
-        dl->AddLine(ImVec2(br0.x + 8.0f * s, br0.y + brHdrH),
-                    ImVec2(br1.x - 8.0f * s, br0.y + brHdrH),
-                    IM_COL32(94, 205, 245, 155), 1.2f);
+        dl->AddLine(ImVec2(br0.x + 14.0f * s, br0.y + brHdrH),
+                    ImVec2(br1.x - 14.0f * s, br0.y + brHdrH),
+                    IM_COL32(110, 210, 246, 150), 1.4f);
 
-        const float brTitleFont = std::max(13.5f, 18.5f * s);
-        const char* kBrowserTitle = "Salas Activas en Red";
+        const float brTitleFont = std::max(15.0f, 20.5f * s);
+        const char* kBrowserTitle = "Salas Activas";
         const ImVec2 btSz = font->CalcTextSizeA(brTitleFont, FLT_MAX, 0.0f, kBrowserTitle);
         dl->AddText(font, brTitleFont,
-                    ImVec2(br0.x + 14.0f * s, br0.y + (brHdrH - btSz.y) * 0.5f),
-                    kTextHeaderCyan, kBrowserTitle);
+                    ImVec2(br0.x + 18.0f * s, br0.y + (brHdrH - btSz.y) * 0.5f),
+                    kResortBlue, kBrowserTitle);
 
         char countBuf[24];
         std::snprintf(countBuf, sizeof(countBuf), "%zu %s", rooms.size(), rooms.size() == 1 ? "sala" : "salas");
+        const float cntFont = std::max(12.0f, 14.5f * s);
+        const ImVec2 cntTs = font->CalcTextSizeA(cntFont, FLT_MAX, 0.0f, countBuf);
+        const float cntH = cntTs.y + std::max(3.5f, 4.5f * s) * 2.0f;
         DrawWuhuBadge(dl, font,
-                      ImVec2(br0.x + 14.0f * s + btSz.x + 10.0f * s,
-                             br0.y + (brHdrH - (badgeFontSize + 7.0f * s)) * 0.5f),
-                      countBuf, kPillTop, kPillBot, kTextNavy, badgeFontSize, s * 0.9f);
+                      ImVec2(br0.x + 18.0f * s + btSz.x + 12.0f * s, br0.y + (brHdrH - cntH) * 0.5f),
+                      countBuf, kPillTop, kPillBot, kTextNavy, cntFont, s * 0.92f);
 
         // Circular glossy Refresh button
-        const float refSz = std::max(26.0f, brHdrH - 10.0f * s);
+        const float refSz = std::max(30.0f, brHdrH - 12.0f * s);
         if (DrawWuhuGlossPill(dl, font, "##BtnRefreshRooms",
-                              ImVec2(br1.x - refSz - 10.0f * s, br0.y + (brHdrH - refSz) * 0.5f),
+                              ImVec2(br1.x - refSz - 12.0f * s, br0.y + (brHdrH - refSz) * 0.5f),
                               ImVec2(refSz, refSz), "", nullptr, MedallionIcon::Refresh,
                               PillStyle::AquaWhite, (nowSec - st.lastProbeClickTime) < 0.6,
                               false, blockBgInput, s * 0.85f)) {
@@ -4804,7 +4918,7 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         }
 
         // Scrollable Room List
-        const float listPad = 10.0f * s;
+        const float listPad = 14.0f * s;
         const ImVec2 listPos(br0.x + listPad, br0.y + brHdrH + listPad * 0.75f);
         const ImVec2 listSize(rightW - listPad * 2.0f, std::max(40.0f, (br1.y - listPad) - listPos.y));
         ImGui::SetCursorScreenPos(listPos);
@@ -4812,32 +4926,38 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         ImDrawList* listDl = ImGui::GetWindowDrawList();
 
         if (rooms.empty()) {
-            // Friendly pulsing radar empty state
-            const ImVec2 emptyCenter(listPos.x + listSize.x * 0.5f, listPos.y + listSize.y * 0.36f);
-            const float baseR = std::clamp(listSize.y * 0.14f, 16.0f, 34.0f);
-            const float phase1 = static_cast<float>(std::fmod(nowSec * 0.65, 1.0));
-            const float phase2 = static_cast<float>(std::fmod(nowSec * 0.65 + 0.5, 1.0));
-            listDl->AddCircle(emptyCenter, baseR * (0.7f + phase1 * 1.5f),
-                              IM_COL32(21, 153, 216, static_cast<int>((1.0f - phase1) * 145.0f)), 32, 2.2f * s);
-            listDl->AddCircle(emptyCenter, baseR * (0.7f + phase2 * 1.5f),
-                              IM_COL32(30, 200, 232, static_cast<int>((1.0f - phase2) * 145.0f)), 32, 2.2f * s);
-            listDl->AddCircleFilled(emptyCenter, baseR * 0.72f, kWhite, 28);
-            listDl->AddCircle(emptyCenter, baseR * 0.72f, kAquaRim, 28, 2.0f * s);
-            DrawMedallionIcon(listDl, emptyCenter, baseR * 0.72f, MedallionIcon::Network, kResortBlue, s);
-
-            const char* kEmptyMain = "Buscando salas en Wi-Fi / LAN (:27887) y Canales 1-10...";
-            const char* kEmptyTip = "Crea una sala o conecta por IP/Tailscale";
-            const float emFont = std::max(12.5f, 16.0f * s);
-            const float tipFont = std::max(11.5f, 13.5f * s);
+            // Optically centered, airy water-ripple radar empty state
+            const char* kEmptyMain = "Buscando salas en red...";
+            const char* kEmptyTip = "Crea una sala o elige un canal libre abajo";
+            const float emFont = FitFontSize(font, kEmptyMain, listSize.x - 24.0f, std::max(15.0f, 20.5f * s), 12.0f);
+            const float tipFont = FitFontSize(font, kEmptyTip, listSize.x - 24.0f, std::max(12.5f, 15.5f * s), 10.5f);
             const ImVec2 emSz = font->CalcTextSizeA(emFont, FLT_MAX, 0.0f, kEmptyMain);
             const ImVec2 tipSz = font->CalcTextSizeA(tipFont, FLT_MAX, 0.0f, kEmptyTip);
+            const float baseR = std::clamp(listSize.y * 0.145f, 20.0f, 38.0f);
+            const float gapIconText = std::max(14.0f, 18.0f * s);
+            const float gapLines = std::max(5.0f, 7.0f * s);
+            const float blockH = baseR * 2.0f + gapIconText + emSz.y + gapLines + tipSz.y;
+            const float topY = listPos.y + std::max(8.0f, (listSize.y - blockH) * 0.5f);
+            const ImVec2 emptyCenter(listPos.x + listSize.x * 0.5f, topY + baseR);
+
+            const float phase1 = static_cast<float>(std::fmod(nowSec * 0.62, 1.0));
+            const float phase2 = static_cast<float>(std::fmod(nowSec * 0.62 + 0.5, 1.0));
+            listDl->AddCircle(emptyCenter, baseR * (0.72f + phase1 * 1.45f),
+                              IM_COL32(21, 153, 216, static_cast<int>((1.0f - phase1) * 155.0f)), 36, 2.4f * s);
+            listDl->AddCircle(emptyCenter, baseR * (0.72f + phase2 * 1.45f),
+                              IM_COL32(30, 200, 232, static_cast<int>((1.0f - phase2) * 155.0f)), 36, 2.4f * s);
+            listDl->AddCircleFilled(ImVec2(emptyCenter.x, emptyCenter.y + 3.0f * s), baseR * 0.78f,
+                                    IM_COL32(10, 68, 124, 48), 32);
+            listDl->AddCircleFilled(emptyCenter, baseR * 0.76f, IM_COL32(252, 255, 255, 245), 32);
+            listDl->AddCircle(emptyCenter, baseR * 0.76f, kAquaRim, 32, 2.4f * s);
+            DrawMedallionIcon(listDl, emptyCenter, baseR * 0.76f, MedallionIcon::Network, kResortBlue, s);
+
+            const float textY = topY + baseR * 2.0f + gapIconText;
             listDl->AddText(font, emFont,
-                            ImVec2(listPos.x + std::max(4.0f, (listSize.x - emSz.x) * 0.5f),
-                                   emptyCenter.y + baseR * 1.35f),
+                            ImVec2(listPos.x + (listSize.x - emSz.x) * 0.5f, textY),
                             kTextNavy, kEmptyMain);
             listDl->AddText(font, tipFont,
-                            ImVec2(listPos.x + std::max(4.0f, (listSize.x - tipSz.x) * 0.5f),
-                                   emptyCenter.y + baseR * 1.35f + emSz.y + 6.0f * s),
+                            ImVec2(listPos.x + (listSize.x - tipSz.x) * 0.5f, textY + emSz.y + gapLines),
                             kTextSlate, kEmptyTip);
         } else {
             const float rowW = std::max(160.0f, ImGui::GetContentRegionAvail().x - 4.0f);
