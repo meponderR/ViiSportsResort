@@ -1,5 +1,6 @@
 #pragma once
 
+#include <aurora/aurora.h>
 #include <aurora/math.hpp>
 #include <webgpu/webgpu_cpp.h>
 
@@ -63,6 +64,12 @@ void set_shot_window(const float seatFromQuad[12], float halfWidth) noexcept;
 bool shot_window_raised() noexcept;
 // Frame worker: the texture gfx::render_shot_window last drew.
 void set_shot_window_view(const gfx::WatchSection& view) noexcept;
+// Live 3D Partner TV / low-opacity floating screen (aurora_set_stereo_partner_pip). Any thread.
+void set_partner_pip(const AuroraPartnerPipConfig* config) noexcept;
+// True while Partner PiP is enabled (WORLD_TV or HEAD_FLOAT); writes the requested partner player index.
+bool partner_pip_active(uint32_t& partnerIndexOut) noexcept;
+// Frame worker: the texture gfx::render_partner_pip last drew.
+void set_partner_pip_view(const gfx::WatchSection& view) noexcept;
 bool has_watch_sections() noexcept;
 
 // Draws it over a virtual-screen eye image, which is shown flat as a quad.

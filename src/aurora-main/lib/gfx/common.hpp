@@ -463,6 +463,10 @@ bool render_watch(SealedFrame& frame, wgpu::CommandEncoder& cmd, std::array<Watc
 // (the world through the game's own camera; no ortho HUD, no small-viewport insets) replayed with their
 // mono transforms into an offscreen texture. Writes it to `out`; false when the frame has no display.
 bool render_shot_window(SealedFrame& frame, wgpu::CommandEncoder& cmd, WatchSection& out);
+// Live partner PiP TV / floating screen (aurora_set_stereo_partner_pip): fast 1-sample replay of the
+// partner's split-screen subview (or full shared camera when playerCount <= 1) into a compact offscreen target.
+bool render_partner_pip(SealedFrame& frame, wgpu::CommandEncoder& cmd, WatchSection& out, uint32_t partnerIndex,
+                        uint32_t playerCount, uint32_t splitAxis);
 // The immersive window's mask on an eye image that holds the duplicated mono
 // picture instead of a replay (a windowed frame whose stereo replay could not
 // be prepared), so the compositor never blends an undefined alpha channel.

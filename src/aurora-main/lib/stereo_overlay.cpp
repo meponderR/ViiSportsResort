@@ -12,6 +12,7 @@
 
 #include "tracy/Tracy.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -312,6 +313,130 @@ struct ShotWindowUniform {
 };
 static_assert(sizeof(ShotWindowUniform) == 96);
 ShotWindowState g_shotWindow;
+
+// Live 3D Partner TV / low-opacity movable floating screen (aurora_set_stereo_partner_pip).
+std::mutex g_partnerPipMutex;
+AuroraPartnerPipConfig g_partnerPipConfig{};
+std::atomic_bool g_partnerPipActive{false};
+struct PartnerPipState {
+  wgpu::RenderPipeline pipeline;
+  wgpu::BindGroupLayout bindGroupLayout;
+  wgpu::TextureFormat pipelineFormat = wgpu::TextureFormat::Undefined;
+  wgpu::Sampler sampler;
+  std::array<wgpu::Buffer, AURORA_STEREO_EYE_COUNT> uniforms;
+  std::array<wgpu::BindGroup, AURORA_STEREO_EYE_COUNT> bindGroups;
+  gfx::WatchSection view;
+  wgpu::TextureView boundView;
+};
+
+// Sleek glossy Wuhu Resort TV / Projector bezel around the live partner feed,
+// with pearl-white/light-aqua casing, top-edge glossy specular sheen, dark-navy
+// screen recess rim, emerald/cyan live status LED dot, and global opacity control.
+constexpr const char* kPartnerPipShader = R"""(
+struct PartnerPip {
+    clip_from_quad: mat4x4<f32>,
+    // xy: outer bezel half size (m); z: outer corner radius (m); w: bezel thickness (m).
+    outer: vec4<f32>,
+    // xy: inner screen half size (m); z: inner corner radius (m); w: recess rim width (m).
+    inner: vec4<f32>,
+    // x: opacity (0.12..1.0); y: mode (1=world TV, 2=head float); zw: reserved.
+    style: vec4<f32>,
+};
+@group(0) @binding(0)
+var<uniform> pip: PartnerPip;
+@group(0) @binding(1)
+var pip_sampler: sampler;
+@group(0) @binding(2)
+var pip_texture: texture_2d<f32>;
+
+struct VertexOutput {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) local: vec2<f32>,
+};
+
+var<private> corners: array<vec2<f32>, 4> = array<vec2<f32>, 4>(
+    vec2(-1.0, 1.0),
+    vec2(-1.0, -1.0),
+    vec2(1.0, 1.0),
+    vec2(1.0, -1.0),
+);
+
+@vertex
+fn vs_main(@builtin(vertex_index) vtxIdx: u32) -> VertexOutput {
+    let corner = corners[vtxIdx];
+    var out: VertexOutput;
+    out.pos = vec4<f32>(corner, 0.0, 1.0) * pip.clip_from_quad;
+    out.local = corner;
+    return out;
+}
+
+fn rbox(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - (b - vec2<f32>(r, r));
+    return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    let p = in.local * pip.outer.xy;
+    let aa = max(max(fwidth(p.x), fwidth(p.y)), 1e-5);
+    let dOut = rbox(p, pip.outer.xy, pip.outer.z);
+    let aOut = 1.0 - smoothstep(-aa, aa, dOut);
+    if (aOut <= 0.001) {
+        discard;
+    }
+    let recess = pip.inner.w;
+    let dRecess = rbox(p, pip.inner.xy + vec2<f32>(recess, recess), pip.inner.z + recess);
+    let dImg = rbox(p, pip.inner.xy, pip.inner.z);
+    let aRecess = 1.0 - smoothstep(-aa, aa, dRecess);
+    let aImg = 1.0 - smoothstep(-aa, aa, dImg);
+
+    let uv = vec2<f32>(0.5 + 0.5 * p.x / pip.inner.x, 0.5 - 0.5 * p.y / pip.inner.y);
+    let img = textureSampleLevel(pip_texture, pip_sampler, clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)), 0.0).rgb;
+
+    // Pearl-white to light-aqua Wuhu Resort casing with subtle rounded bevel shading.
+    let vGrad = clamp(0.5 + 0.5 * in.local.y, 0.0, 1.0);
+    let pearlTop = vec3<f32>(0.95, 0.985, 1.0);
+    let aquaBot = vec3<f32>(0.76, 0.91, 0.97);
+    var bezel = mix(aquaBot, pearlTop, vGrad);
+
+    let edgeRim = smoothstep(-pip.outer.w * 0.45, 0.0, dOut);
+    bezel = mix(bezel, vec3<f32>(0.52, 0.75, 0.86), edgeRim * 0.42);
+
+    // Soft glossy specular sheen along the top edge of the bezel.
+    let topBand = smoothstep(0.62, 0.96, vGrad) * (1.0 - smoothstep(0.0, pip.outer.w * 0.85, -dOut));
+    let horizFade = 1.0 - 0.55 * abs(in.local.x);
+    bezel = mix(bezel, vec3<f32>(1.0, 1.0, 1.0), clamp(topBand * horizFade * 0.65, 0.0, 0.65));
+
+    // Tiny glowing emerald/cyan live status dot in the bottom-right corner of the bezel.
+    let bw = pip.outer.w;
+    let dotCenter = vec2<f32>(pip.inner.x - bw * 1.15, -(pip.inner.y + bw * 0.52));
+    let dotDist = length(p - dotCenter);
+    let dotCore = 1.0 - smoothstep(bw * 0.16, bw * 0.25, dotDist);
+    let glowScaled = dotDist / max(bw * 0.42, 1e-4);
+    let dotGlow = exp(-(glowScaled * glowScaled)) * 0.55;
+    let ledColor = vec3<f32>(0.12, 0.96, 0.76);
+    let ledCoreColor = vec3<f32>(0.78, 1.0, 0.95);
+    bezel = mix(bezel, ledColor, clamp(dotGlow * (1.0 - aRecess), 0.0, 0.85));
+    bezel = mix(bezel, ledCoreColor, clamp(dotCore * (1.0 - aRecess), 0.0, 1.0));
+
+    // Subtle dark-navy screen recess rim separating bezel and live partner video.
+    let navyRim = vec3<f32>(0.06, 0.13, 0.22);
+    var color = mix(bezel, navyRim, aRecess);
+    color = mix(color, img, aImg);
+
+    let alpha = clamp(aOut, 0.0, 1.0);
+    return vec4<f32>(color, alpha * pip.style.x);
+}
+)""";
+
+struct PartnerPipUniform {
+  Mat4x4<float> clipFromQuad;
+  float outer[4];
+  float inner[4];
+  float style[4];
+};
+static_assert(sizeof(PartnerPipUniform) == 112);
+PartnerPipState g_partnerPip;
 
 struct FadeState {
   wgpu::RenderPipeline pipeline;
@@ -1162,6 +1287,270 @@ void composite_shot_window(const wgpu::CommandEncoder& encoder, const wgpu::Text
   pass.End();
 }
 
+bool ensure_partner_pip_pipeline() {
+  auto& pp = g_partnerPip;
+  const auto format = webgpu::g_graphicsConfig.surfaceConfiguration.format;
+  if (pp.pipeline && pp.pipelineFormat == format) {
+    return true;
+  }
+  pp.pipeline = {};
+  pp.bindGroups = {};
+  pp.boundView = {};
+  wgpu::ShaderSourceWGSL source{};
+  source.code = kPartnerPipShader;
+  const wgpu::ShaderModuleDescriptor moduleDescriptor{
+      .nextInChain = &source,
+      .label = "Headset partner PiP module",
+  };
+  const auto module = g_device.CreateShaderModule(&moduleDescriptor);
+  const std::array layoutEntries{
+      wgpu::BindGroupLayoutEntry{
+          .binding = 0,
+          .visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment,
+          .buffer = wgpu::BufferBindingLayout{.type = wgpu::BufferBindingType::Uniform,
+                                              .minBindingSize = sizeof(PartnerPipUniform)},
+      },
+      wgpu::BindGroupLayoutEntry{
+          .binding = 1,
+          .visibility = wgpu::ShaderStage::Fragment,
+          .sampler = wgpu::SamplerBindingLayout{.type = wgpu::SamplerBindingType::Filtering},
+      },
+      wgpu::BindGroupLayoutEntry{
+          .binding = 2,
+          .visibility = wgpu::ShaderStage::Fragment,
+          .texture = wgpu::TextureBindingLayout{.sampleType = wgpu::TextureSampleType::Float,
+                                                .viewDimension = wgpu::TextureViewDimension::e2D},
+      },
+  };
+  const wgpu::BindGroupLayoutDescriptor layoutDescriptor{
+      .label = "Headset partner PiP bind group layout",
+      .entryCount = layoutEntries.size(),
+      .entries = layoutEntries.data(),
+  };
+  pp.bindGroupLayout = g_device.CreateBindGroupLayout(&layoutDescriptor);
+  const wgpu::PipelineLayoutDescriptor pipelineLayoutDescriptor{
+      .label = "Headset partner PiP pipeline layout",
+      .bindGroupLayoutCount = 1,
+      .bindGroupLayouts = &pp.bindGroupLayout,
+  };
+  const auto pipelineLayout = g_device.CreatePipelineLayout(&pipelineLayoutDescriptor);
+  const wgpu::BlendState blend{
+      .color = {.operation = wgpu::BlendOperation::Add,
+                .srcFactor = wgpu::BlendFactor::SrcAlpha,
+                .dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha},
+      .alpha = {.operation = wgpu::BlendOperation::Add,
+                .srcFactor = wgpu::BlendFactor::One,
+                .dstFactor = wgpu::BlendFactor::OneMinusSrcAlpha},
+  };
+  const std::array colorTargets{wgpu::ColorTargetState{
+      .format = format,
+      .blend = &blend,
+      .writeMask = wgpu::ColorWriteMask::All,
+  }};
+  const wgpu::FragmentState fragmentState{
+      .module = module,
+      .entryPoint = "fs_main",
+      .targetCount = colorTargets.size(),
+      .targets = colorTargets.data(),
+  };
+  const wgpu::RenderPipelineDescriptor pipelineDescriptor{
+      .label = "Headset partner PiP pipeline",
+      .layout = pipelineLayout,
+      .vertex = wgpu::VertexState{.module = module, .entryPoint = "vs_main"},
+      .primitive = wgpu::PrimitiveState{.topology = wgpu::PrimitiveTopology::TriangleStrip,
+                                        .cullMode = wgpu::CullMode::None},
+      .multisample = wgpu::MultisampleState{.count = 1, .mask = UINT32_MAX},
+      .fragment = &fragmentState,
+  };
+  pp.pipeline = g_device.CreateRenderPipeline(&pipelineDescriptor);
+  if (!pp.pipeline) {
+    return false;
+  }
+  if (!pp.sampler) {
+    const wgpu::SamplerDescriptor samplerDesc{
+        .label = "Headset partner PiP sampler",
+        .addressModeU = wgpu::AddressMode::ClampToEdge,
+        .addressModeV = wgpu::AddressMode::ClampToEdge,
+        .magFilter = wgpu::FilterMode::Linear,
+        .minFilter = wgpu::FilterMode::Linear,
+    };
+    pp.sampler = g_device.CreateSampler(&samplerDesc);
+  }
+  for (auto& uniform : pp.uniforms) {
+    if (!uniform) {
+      const wgpu::BufferDescriptor bufDesc{
+          .label = "Headset partner PiP uniform",
+          .usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst,
+          .size = sizeof(PartnerPipUniform),
+      };
+      uniform = g_device.CreateBuffer(&bufDesc);
+    }
+  }
+  pp.pipelineFormat = format;
+  return true;
+}
+
+// Builds a seat-space 3x4 pose at (offsetX, offsetY, -distanceMeters) gently angled toward the
+// player at the origin (0, 0, 0) with zero roll, like a mounted Wuhu arena projector / TV.
+void build_partner_world_pose(float offsetX, float offsetY, float distanceMeters, float outSeatFromQuad[12]) noexcept {
+  const float cx = offsetX;
+  const float cy = offsetY;
+  const float cz = -std::max(distanceMeters, 0.25f);
+  // +Z of the quad faces toward the player at the origin (0, 0, 0).
+  float zx = -cx;
+  float zy = -cy;
+  float zz = -cz;
+  const float zLen = std::sqrt(zx * zx + zy * zy + zz * zz);
+  if (zLen > 1e-4f) {
+    zx /= zLen;
+    zy /= zLen;
+    zz /= zLen;
+  } else {
+    zx = 0.f;
+    zy = 0.f;
+    zz = 1.f;
+  }
+  // X = normalize(cross(worldUp=(0,1,0), Z)) = normalize((zz, 0, -zx)).
+  float xx = zz;
+  float xy = 0.f;
+  float xz = -zx;
+  const float xLen = std::sqrt(xx * xx + xz * xz);
+  if (xLen > 1e-4f) {
+    xx /= xLen;
+    xz /= xLen;
+  } else {
+    xx = 1.f;
+    xy = 0.f;
+    xz = 0.f;
+  }
+  // Y = cross(Z, X).
+  const float yx = zy * xz - zz * xy;
+  const float yy = zz * xx - zx * xz;
+  const float yz = zx * xy - zy * xx;
+  outSeatFromQuad[0] = xx;
+  outSeatFromQuad[1] = yx;
+  outSeatFromQuad[2] = zx;
+  outSeatFromQuad[3] = cx;
+  outSeatFromQuad[4] = xy;
+  outSeatFromQuad[5] = yy;
+  outSeatFromQuad[6] = zy;
+  outSeatFromQuad[7] = cy;
+  outSeatFromQuad[8] = xz;
+  outSeatFromQuad[9] = yz;
+  outSeatFromQuad[10] = zz;
+  outSeatFromQuad[11] = cz;
+}
+
+// Eye/head-locked projection: eyeFrustum * translate(offsetX, offsetY, -distanceMeters) * scale(halfWidth, halfHeight, 1).
+Mat4x4<float> head_float_projection(const Mat4x4<float>& eyeFrustum, float offsetX, float offsetY,
+                                    float distanceMeters, float halfWidth, float halfHeight) noexcept {
+  const float z = -std::max(distanceMeters, 0.25f);
+  Mat4x4<float> out{};
+  out.m0 = {eyeFrustum.m0[0] * halfWidth, 0.f, 0.f, eyeFrustum.m0[0] * offsetX + eyeFrustum.m0[2] * z};
+  out.m1 = {0.f, eyeFrustum.m1[1] * halfHeight, 0.f, eyeFrustum.m1[1] * offsetY + eyeFrustum.m1[2] * z};
+  out.m3 = {0.f, 0.f, 0.f, -z};
+  out.m2 = {0.f, 0.f, 0.f, 0.5f * (-z)};
+  return out;
+}
+
+void composite_partner_pip(const wgpu::CommandEncoder& encoder, const wgpu::TextureView& target,
+                           const Mat4x4<float>& eyeFrustum, const Mat3x4<float>& viewFromCenter,
+                           float unitsPerMeter, uint32_t eyeIndex, uint32_t expectedMode) noexcept {
+  if (!g_partnerPipActive.load(std::memory_order_acquire) || eyeIndex >= AURORA_STEREO_EYE_COUNT || !target) {
+    return;
+  }
+  AuroraPartnerPipConfig cfg{};
+  {
+    std::lock_guard lock(g_partnerPipMutex);
+    cfg = g_partnerPipConfig;
+  }
+  if (cfg.mode != expectedMode) {
+    return;
+  }
+  if (expectedMode == AURORA_PARTNER_PIP_WORLD_TV && !(unitsPerMeter > 0.f)) {
+    return;
+  }
+  auto& pp = g_partnerPip;
+  if (!pp.view.view || !(pp.view.width > 0.f) || !(pp.view.height > 0.f) || !ensure_partner_pip_pipeline()) {
+    return;
+  }
+  if (pp.view.view.Get() != pp.boundView.Get()) {
+    pp.boundView = pp.view.view;
+    pp.bindGroups = {};
+  }
+  auto& bindGroup = pp.bindGroups[eyeIndex];
+  if (!bindGroup) {
+    const std::array entries{
+        wgpu::BindGroupEntry{.binding = 0, .buffer = pp.uniforms[eyeIndex], .size = sizeof(PartnerPipUniform)},
+        wgpu::BindGroupEntry{.binding = 1, .sampler = pp.sampler},
+        wgpu::BindGroupEntry{.binding = 2, .textureView = pp.boundView},
+    };
+    const wgpu::BindGroupDescriptor desc{
+        .label = "Headset partner PiP bind group",
+        .layout = pp.bindGroupLayout,
+        .entryCount = entries.size(),
+        .entries = entries.data(),
+    };
+    bindGroup = g_device.CreateBindGroup(&desc);
+  }
+  const float widthMeters = (cfg.widthMeters > 0.f) ? std::clamp(cfg.widthMeters, 0.2f, 4.0f) : 0.85f;
+  const float distanceMeters = (cfg.distanceMeters > 0.f) ? std::clamp(cfg.distanceMeters, 0.4f, 8.0f) : 1.85f;
+  const float opacity = std::clamp(cfg.opacity, 0.12f, 1.0f);
+  const float innerW = 0.5f * widthMeters;
+  const float innerH = innerW * pp.view.height / pp.view.width;
+  const float bezel = 0.068f * innerW;
+  const float recess = 0.22f * bezel;
+  const float innerRadius = 0.035f * innerW;
+  const float outerW = innerW + bezel;
+  const float outerH = innerH + bezel;
+  const float outerRadius = innerRadius + bezel;
+
+  PartnerPipUniform uniform{};
+  if (expectedMode == AURORA_PARTNER_PIP_WORLD_TV) {
+    WatchRequest outer{};
+    if (cfg.useCustomWorldPose != 0) {
+      std::copy(std::begin(cfg.worldSeatFromQuad), std::end(cfg.worldSeatFromQuad), std::begin(outer.seatFromQuad));
+    } else {
+      build_partner_world_pose(cfg.offsetX, cfg.offsetY, distanceMeters, outer.seatFromQuad);
+    }
+    outer.halfWidth = outerW;
+    outer.halfHeight = outerH;
+    uniform.clipFromQuad = watch_projection(eyeFrustum, viewFromCenter, unitsPerMeter, outer);
+  } else {
+    uniform.clipFromQuad = head_float_projection(eyeFrustum, cfg.offsetX, cfg.offsetY, distanceMeters, outerW, outerH);
+  }
+  uniform.outer[0] = outerW;
+  uniform.outer[1] = outerH;
+  uniform.outer[2] = outerRadius;
+  uniform.outer[3] = bezel;
+  uniform.inner[0] = innerW;
+  uniform.inner[1] = innerH;
+  uniform.inner[2] = innerRadius;
+  uniform.inner[3] = recess;
+  uniform.style[0] = opacity;
+  uniform.style[1] = static_cast<float>(cfg.mode);
+  g_queue.WriteBuffer(pp.uniforms[eyeIndex], 0, &uniform, sizeof(uniform));
+
+  const std::array attachments{
+      wgpu::RenderPassColorAttachment{
+          .view = target,
+          .loadOp = wgpu::LoadOp::Load,
+          .storeOp = wgpu::StoreOp::Store,
+      },
+  };
+  const wgpu::RenderPassDescriptor descriptor{
+      .label = eyeIndex == 0 ? "Headset partner PiP left eye" : "Headset partner PiP right eye",
+      .colorAttachmentCount = attachments.size(),
+      .colorAttachments = attachments.data(),
+      .timestampWrites = gfx::gpu_timing_pass(gfx::GpuTimingCategory::Panel),
+  };
+  const auto pass = encoder.BeginRenderPass(&descriptor);
+  pass.SetPipeline(pp.pipeline);
+  pass.SetBindGroup(0, bindGroup, 0, nullptr);
+  pass.Draw(4);
+  pass.End();
+}
+
 float slot_aspect(const Slot& slot) noexcept {
   const auto& size = slot.texture.size;
   return size.height != 0 ? static_cast<float>(size.width) / static_cast<float>(size.height) : 0.f;
@@ -1240,6 +1629,7 @@ void composite_scene(const wgpu::CommandEncoder& encoder, const wgpu::TextureVie
                      const Mat4x4<float>& eyeFrustum, const Mat3x4<float>& viewFromCenter, uint32_t eyeIndex,
                      float unitsPerMeter) noexcept {
   composite_shot_window(encoder, eye, eyeFrustum, viewFromCenter, unitsPerMeter, eyeIndex);
+  composite_partner_pip(encoder, eye, eyeFrustum, viewFromCenter, unitsPerMeter, eyeIndex, AURORA_PARTNER_PIP_WORLD_TV);
   composite_watch(encoder, eye, eyeFrustum, viewFromCenter, unitsPerMeter, eyeIndex);
   composite_callout(encoder, eye, eyeFrustum, viewFromCenter, unitsPerMeter, eyeIndex);
 }
@@ -1247,6 +1637,7 @@ void composite_scene(const wgpu::CommandEncoder& encoder, const wgpu::TextureVie
 void composite_immersive(const wgpu::CommandEncoder& encoder, const wgpu::TextureView& eye,
                          const Mat4x4<float>& eyeFrustum, const Mat3x4<float>& viewFromCenter,
                          uint32_t eyeIndex) noexcept {
+  composite_partner_pip(encoder, eye, eyeFrustum, viewFromCenter, 1.0f, eyeIndex, AURORA_PARTNER_PIP_HEAD_FLOAT);
   auto& state = g_state;
   if (state.panelSlot.visible && !layer_mode()) {
     float screenWidth = 0.f;
@@ -1435,6 +1826,38 @@ void set_shot_window_view(const gfx::WatchSection& view) noexcept {
     g_shotWindow.view = view;
   }
 }
+
+void set_partner_pip(const AuroraPartnerPipConfig* config) noexcept {
+  std::lock_guard lock(g_partnerPipMutex);
+  if (config == nullptr || config->mode == AURORA_PARTNER_PIP_OFF ||
+      (config->mode != AURORA_PARTNER_PIP_WORLD_TV && config->mode != AURORA_PARTNER_PIP_HEAD_FLOAT)) {
+    g_partnerPipConfig = {};
+    g_partnerPipActive.store(false, std::memory_order_release);
+    return;
+  }
+  g_partnerPipConfig = *config;
+  g_partnerPipConfig.opacity = std::clamp(config->opacity, 0.12f, 1.0f);
+  g_partnerPipActive.store(true, std::memory_order_release);
+}
+
+bool partner_pip_active(uint32_t& partnerIndexOut) noexcept {
+  if (!g_partnerPipActive.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::lock_guard lock(g_partnerPipMutex);
+  if (g_partnerPipConfig.mode != AURORA_PARTNER_PIP_WORLD_TV &&
+      g_partnerPipConfig.mode != AURORA_PARTNER_PIP_HEAD_FLOAT) {
+    return false;
+  }
+  partnerIndexOut = g_partnerPipConfig.partnerIndex;
+  return true;
+}
+
+void set_partner_pip_view(const gfx::WatchSection& view) noexcept {
+  if (view.view) {
+    g_partnerPip.view = view;
+  }
+}
 bool has_watch_sections() noexcept { return static_cast<bool>(g_watch.sections[2].view); }
 
 void set_layer_mode(bool enabled) noexcept { g_layerMode.store(enabled, std::memory_order_release); }
@@ -1489,6 +1912,7 @@ void shutdown() noexcept {
   g_watch = {};
   g_callout = {};
   g_shotWindow = {};
+  g_partnerPip = {};
   g_fade = {};
 }
 

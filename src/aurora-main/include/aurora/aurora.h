@@ -397,6 +397,26 @@ void aurora_set_stereo_watch_shot_view(bool enabled);
 // Wii light blue border. Costs a second replay of the frame while shown. Republish every frame; lapses
 // 200 ms after the last call, and null clears it. Any thread.
 void aurora_set_stereo_shot_window(const float seatFromQuad[12], float halfWidthMeters);
+
+typedef enum AuroraPartnerPipMode {
+  AURORA_PARTNER_PIP_OFF = 0,
+  AURORA_PARTNER_PIP_WORLD_TV = 1,
+  AURORA_PARTNER_PIP_HEAD_FLOAT = 2,
+} AuroraPartnerPipMode;
+
+typedef struct AuroraPartnerPipConfig {
+  uint32_t mode;
+  uint32_t partnerIndex;
+  float opacity;
+  float widthMeters;
+  float distanceMeters;
+  float offsetX;
+  float offsetY;
+  float worldSeatFromQuad[12];
+  uint32_t useCustomWorldPose;
+} AuroraPartnerPipConfig;
+
+void aurora_set_stereo_partner_pip(const AuroraPartnerPipConfig* config);
 // Draw tags (the u8 after GX_LOAD_AURORA_DRAW_TAG): the panel's map, its first and second text line.
 // The map section also takes the untagged draws whose viewport lies inside the tagged map's bounds.
 #define AURORA_WATCH_TAG_MAP 1u

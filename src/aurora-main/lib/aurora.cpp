@@ -2556,6 +2556,8 @@ struct SealedFrameContext {
   imgui::StereoOverlay stereoOverlay;
   imgui::HostFramePtr imguiFrame;
   bool metalfxEnabled = false;
+  uint32_t localPlayerCount = 1;
+  uint32_t splitAxis = 0;
 };
 
 const ImDrawData* host_imgui_data(const SealedFrameContext& ctx) noexcept {
@@ -2784,6 +2786,8 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx, u
   // current_frame() advances inside gfx::end_frame; unsigned wrap maps the
   // pre-first-frame UINT32_MAX value to logical frame zero.
   ctx.logicalFrame = gfx::current_frame() + 1;
+  ctx.localPlayerCount = sceneAnchor.localPlayerCount;
+  ctx.splitAxis = sceneAnchor.splitAxis;
   gfx::set_stereo_local_player_count(sceneAnchor.localPlayerCount);
   gfx::set_stereo_local_player_index(sceneAnchor.localPlayerIndex);
   gfx::set_stereo_split_axis(sceneAnchor.splitAxis);
@@ -3071,6 +3075,14 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
       gfx::WatchSection shot{};
       if (gfx::render_shot_window(sealedFrame, encoder, shot)) {
         stereo_overlay::set_shot_window_view(shot);
+      }
+    }
+    // Live 3D Partner TV / low-opacity floating screen: only when enabled (0 GPU cost when OFF).
+    uint32_t partnerIdx = 0;
+    if (stereo_overlay::partner_pip_active(partnerIdx)) {
+      gfx::WatchSection pipView{};
+      if (gfx::render_partner_pip(sealedFrame, encoder, pipView, partnerIdx, ctx.localPlayerCount, ctx.splitAxis)) {
+        stereo_overlay::set_partner_pip_view(pipView);
       }
     }
   }
@@ -3833,6 +3845,9 @@ void aurora_set_stereo_watch_shot_view(bool enabled) {
 }
 void aurora_set_stereo_shot_window(const float seatFromQuad[12], float halfWidthMeters) {
   aurora::stereo_overlay::set_shot_window(seatFromQuad, halfWidthMeters);
+}
+void aurora_set_stereo_partner_pip(const AuroraPartnerPipConfig* config) {
+  aurora::stereo_overlay::set_partner_pip(config);
 }
 
 void aurora_set_stereo_excluded_subviews(const float* rects, uint32_t count) {

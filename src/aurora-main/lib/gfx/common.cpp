@@ -3763,11 +3763,49 @@ bool render_watch(SealedFrame& frame, wgpu::CommandEncoder& cmd, std::array<Watc
 
 namespace {
 WatchTarget g_shotWindowTarget;
+WatchTarget g_partnerPipTarget;
+
+void ensure_partner_pip_target(WatchTarget& t, uint32_t width, uint32_t height) {
+  // Use the mono pipeline's depth format (Depth32Float) and sample count (1 in VR, avoiding 4x VR eye MSAA)
+  // so partner PiP stays under ~0.4 ms GPU time and remains valid regardless of eyeSamples.
+  const uint32_t samples = webgpu::g_graphicsConfig.msaaSamples;
+  const auto depthFormat = webgpu::g_graphicsConfig.depthFormat;
+  if (t.color.texture && t.target.size.width == width && t.target.size.height == height &&
+      t.target.msaaSamples == samples && t.target.depthFormat == depthFormat &&
+      t.color.format == webgpu::g_graphicsConfig.surfaceConfiguration.format) {
+    return;
+  }
+  t = {};
+  t.color = webgpu::create_render_texture(width, height, samples);
+  if (samples > 1) {
+    t.resolved = webgpu::create_render_texture(t.color.size.width, t.color.size.height);
+  }
+  const wgpu::TextureDescriptor depthDescriptor{
+      .label = "Partner PiP depth",
+      .usage = wgpu::TextureUsage::RenderAttachment,
+      .dimension = wgpu::TextureDimension::e2D,
+      .size = t.color.size,
+      .format = depthFormat,
+      .mipLevelCount = 1,
+      .sampleCount = samples,
+  };
+  t.depth = g_device.CreateTexture(&depthDescriptor);
+  t.target = ReplayTarget{
+      .colorView = t.color.view,
+      .resolveView = samples > 1 ? t.resolved.view : wgpu::TextureView{},
+      .depthView = t.depth.CreateView(),
+      .size = t.color.size,
+      .msaaSamples = samples,
+      .depthFormat = depthFormat,
+  };
+  Log.info("Partner PiP target: {}x{} ({}x MSAA)", t.color.size.width, t.color.size.height, samples);
+}
 } // namespace
 
 static void shutdown_watch() noexcept {
   g_watchTargets = {};
   g_shotWindowTarget = {};
+  g_partnerPipTarget = {};
 }
 
 bool render_shot_window(SealedFrame& frame, wgpu::CommandEncoder& cmd, WatchSection& out) {
@@ -3800,6 +3838,55 @@ bool render_shot_window(SealedFrame& frame, wgpu::CommandEncoder& cmd, WatchSect
                   .depthMapping = &frame.data().depthMapping,
                   .clearTargetFirst = true,
                   .worldOnly = true,
+              });
+  t.width = static_cast<float>(display.width);
+  t.height = static_cast<float>(display.height);
+  t.drawn = true;
+  out = WatchSection{
+      .view = t.resolved.texture ? t.resolved.view : t.color.view,
+      .width = t.width,
+      .height = t.height,
+  };
+  return true;
+}
+
+bool render_partner_pip(SealedFrame& frame, wgpu::CommandEncoder& cmd, WatchSection& out, uint32_t partnerIndex,
+                        uint32_t playerCount, uint32_t splitAxis) {
+  ZoneScoped;
+  auto& passes = frame.data().passes;
+  const auto displaySource = stereo_display_source(passes);
+  const ClipRect& display = displaySource.region;
+  if (display.width <= 0 || display.height <= 0) {
+    return false;
+  }
+  const int32_t lastPass = get_stereo_stop_at_display_copy() ? displaySource.lastDisplayCopyPass : -1;
+  constexpr uint32_t kPipMaxW = 512;
+  constexpr uint32_t kPipMaxH = 384;
+  const auto pipH = static_cast<uint32_t>(std::clamp(
+      std::lround(static_cast<double>(kPipMaxW) * static_cast<double>(display.height) /
+                  static_cast<double>(display.width)),
+      16l, static_cast<long>(kPipMaxH)));
+  auto& t = g_partnerPipTarget;
+  ensure_partner_pip_target(t, kPipMaxW, pipH);
+  const bool splitActive = playerCount >= 2;
+  render_impl(passes, cmd,
+              RenderInvocation{
+                  .target = &t.target,
+                  .replaySourceRegion = display,
+                  .localPlayerCount = splitActive ? playerCount : 1u,
+                  .localPlayerIndex = splitActive ? (partnerIndex % playerCount) : 0u,
+                  .splitAxis = splitActive ? splitAxis : 0u,
+                  .replayLastPass = lastPass,
+                  .finalize = false,
+                  .replayOnlyEfb = true,
+                  .skipCopyClears = true,
+                  .encodeTextureBakes = false,
+                  .encodeResolves = false,
+                  .captureDepth = false,
+                  .debugFrame = &frame.data().debug,
+                  .depthMapping = &frame.data().depthMapping,
+                  .clearTargetFirst = true,
+                  .worldOnly = false,
               });
   t.width = static_cast<float>(display.width);
   t.height = static_cast<float>(display.height);

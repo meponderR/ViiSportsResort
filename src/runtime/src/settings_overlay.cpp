@@ -49,7 +49,9 @@
 #include <exception>
 #include <cstdio>
 #include <filesystem>
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -57,6 +59,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -300,12 +303,122 @@ int g_netplayChannel = static_cast<int>(
     std::min<uint32_t>(RuntimeConfigFile::NetplayChannel(0), mkw::netplay::kChannelCount - 1u));
 bool g_netplayShowLobby = RuntimeConfigFile::NetplayShowLobby(true);
 std::string g_netplaySaveStatus;
+int g_partnerTvMode = static_cast<int>(
+    std::min<uint32_t>(RuntimeConfigFile::NetplayPartnerTvMode(0u), 2u));
+float g_partnerTvOpacity = std::clamp(RuntimeConfigFile::NetplayPartnerTvOpacity(0.55f), 0.15f, 1.0f);
+float g_partnerTvWidth = std::clamp(RuntimeConfigFile::NetplayPartnerTvWidth(0.85f), 0.35f, 2.50f);
+float g_partnerTvDistance = std::clamp(RuntimeConfigFile::NetplayPartnerTvDistance(1.85f), 0.80f, 5.00f);
+float g_partnerTvOffsetX = std::clamp(RuntimeConfigFile::NetplayPartnerTvOffsetX(0.62f), -2.00f, 2.00f);
+float g_partnerTvOffsetY = std::clamp(RuntimeConfigFile::NetplayPartnerTvOffsetY(0.38f), -1.20f, 1.50f);
+std::string g_vrPerfBoostStatus;
 ImFont* g_wuhuDesktopFont = nullptr;
 ImFont* g_wuhuVrFont = nullptr;
 ImTextureID g_wuhuBgTexture = 0;
 uint32_t g_wuhuBgWidth = 0;
 uint32_t g_wuhuBgHeight = 0;
 bool g_wuhuBgLoadedAttempted = false;
+ImTextureID g_wuhuEmblemTexture = 0;
+uint32_t g_wuhuEmblemWidth = 0;
+uint32_t g_wuhuEmblemHeight = 0;
+bool g_wuhuEmblemLoadedAttempted = false;
+
+std::string FormatConfigFloat(float value, int precision = 2) {
+    std::ostringstream oss;
+    oss.imbue(std::locale::classic());
+    oss << std::fixed << std::setprecision(precision) << value;
+    return oss.str();
+}
+
+template <typename Cfg, typename = void>
+struct HasNetplayPartnerTvFields : std::false_type {};
+
+template <typename Cfg>
+struct HasNetplayPartnerTvFields<
+    Cfg, std::void_t<decltype(std::declval<Cfg&>().netplayPartnerTvMode),
+                     decltype(std::declval<Cfg&>().netplayPartnerTvOpacity),
+                     decltype(std::declval<Cfg&>().netplayPartnerTvWidth),
+                     decltype(std::declval<Cfg&>().netplayPartnerTvDistance),
+                     decltype(std::declval<Cfg&>().netplayPartnerTvOffsetX),
+                     decltype(std::declval<Cfg&>().netplayPartnerTvOffsetY)>> : std::true_type {};
+
+template <typename Cfg>
+void MirrorPartnerTvIntoConfig(Cfg& config, uint32_t mode, float opacity, float width,
+                               float distance, float offsetX, float offsetY) {
+    if constexpr (HasNetplayPartnerTvFields<Cfg>::value) {
+        config.netplayPartnerTvMode = mode;
+        config.netplayPartnerTvOpacity = opacity;
+        config.netplayPartnerTvWidth = width;
+        config.netplayPartnerTvDistance = distance;
+        config.netplayPartnerTvOffsetX = offsetX;
+        config.netplayPartnerTvOffsetY = offsetY;
+    } else {
+        (void)config;
+        (void)mode;
+        (void)opacity;
+        (void)width;
+        (void)distance;
+        (void)offsetX;
+        (void)offsetY;
+    }
+}
+
+void PushPartnerTvToAurora(bool forceOff = false) noexcept {
+    AuroraPartnerPipConfig cfg{};
+    if (forceOff || g_partnerTvMode <= 0) {
+        cfg.mode = AURORA_PARTNER_PIP_OFF;
+    } else {
+        cfg.mode = (g_partnerTvMode == 1)
+                       ? static_cast<uint32_t>(AURORA_PARTNER_PIP_WORLD_TV)
+                       : static_cast<uint32_t>(AURORA_PARTNER_PIP_HEAD_FLOAT);
+    }
+    cfg.partnerIndex = mkw::netplay::IsNetplayEnabled()
+                           ? (mkw::netplay::LocalPlayerIndex() == 0 ? 1u : 0u)
+                           : 1u;
+    cfg.opacity = std::clamp(g_partnerTvOpacity, 0.15f, 1.0f);
+    cfg.widthMeters = std::clamp(g_partnerTvWidth, 0.35f, 2.50f);
+    cfg.distanceMeters = std::clamp(g_partnerTvDistance, 0.80f, 5.00f);
+    cfg.offsetX = std::clamp(g_partnerTvOffsetX, -2.00f, 2.00f);
+    cfg.offsetY = std::clamp(g_partnerTvOffsetY, -1.20f, 1.50f);
+    cfg.useCustomWorldPose = 0u;
+    aurora_set_stereo_partner_pip(&cfg);
+}
+
+bool SavePartnerTvConfig() {
+    const uint32_t clampedMode = static_cast<uint32_t>(std::clamp(g_partnerTvMode, 0, 2));
+    const float clampedOpacity = std::clamp(g_partnerTvOpacity, 0.15f, 1.0f);
+    const float clampedWidth = std::clamp(g_partnerTvWidth, 0.35f, 2.50f);
+    const float clampedDistance = std::clamp(g_partnerTvDistance, 0.80f, 5.00f);
+    const float clampedOffsetX = std::clamp(g_partnerTvOffsetX, -2.00f, 2.00f);
+    const float clampedOffsetY = std::clamp(g_partnerTvOffsetY, -1.20f, 1.50f);
+    g_partnerTvMode = static_cast<int>(clampedMode);
+    g_partnerTvOpacity = clampedOpacity;
+    g_partnerTvWidth = clampedWidth;
+    g_partnerTvDistance = clampedDistance;
+    g_partnerTvOffsetX = clampedOffsetX;
+    g_partnerTvOffsetY = clampedOffsetY;
+
+    const bool saved = RuntimeConfigFile::EditConfigFile(
+        [&](const std::string& text) -> std::optional<std::string> {
+            std::optional<std::string> updated = text;
+            const auto set = [&updated](const char* key, const std::string& value) {
+                if (updated) {
+                    updated = RuntimeConfigFile::UpdateSettingText(*updated, "netplay", key, value);
+                }
+            };
+            set("partner_tv_mode", std::to_string(clampedMode));
+            set("partner_tv_opacity", FormatConfigFloat(clampedOpacity, 2));
+            set("partner_tv_width", FormatConfigFloat(clampedWidth, 2));
+            set("partner_tv_distance", FormatConfigFloat(clampedDistance, 2));
+            set("partner_tv_offset_x", FormatConfigFloat(clampedOffsetX, 2));
+            set("partner_tv_offset_y", FormatConfigFloat(clampedOffsetY, 2));
+            return updated;
+        });
+    if (saved) {
+        MirrorPartnerTvIntoConfig(RuntimeConfigFile::Mutable(), clampedMode, clampedOpacity,
+                                  clampedWidth, clampedDistance, clampedOffsetX, clampedOffsetY);
+    }
+    return saved;
+}
 
 ImFont* TryAddWuhuFont(ImFontAtlas* atlas, float sizePixels) {
     if (atlas == nullptr) {
@@ -1668,6 +1781,67 @@ void ResetVrSettings() {
     RT_LOG(RT_TAG_RUNTIME) << "[settings] VR and Camera settings reset to their defaults" << std::endl;
 }
 
+bool ApplyVrFluidoPerformanceBoost() {
+    const bool saved = RuntimeConfigFile::EditConfigFile(
+        [](const std::string& text) -> std::optional<std::string> {
+            std::optional<std::string> updated = text;
+            const auto set = [&updated](const char* section, const char* key, const std::string& value) {
+                if (updated) {
+                    updated = RuntimeConfigFile::UpdateSettingText(*updated, section, key, value);
+                }
+            };
+            set("vr", "antialiasing", "false");
+            set("vr", "render_scale", "0.85");
+            set("video", "gx_overlap_frames", "true");
+            set("video", "deindex_vertices", "true");
+            set("video", "geometry_cache_mb", "32");
+            set("video", "native_vertex_input", "true");
+            return updated;
+        });
+    auto& config = RuntimeConfigFile::Mutable();
+    config.vrAntialiasing = false;
+    config.vrRenderScale = 0.85f;
+    config.gxOverlapFrames = true;
+    config.deindexVertices = true;
+    config.geometryCacheMb = 32u;
+    config.nativeVertexInput = true;
+    g_vrRenderScalePercent = 85;
+    mkw::vr::OpenXRSetRenderScale(0.85f);
+    if (saved) {
+        g_vrPerfBoostStatus = "Aplicado! Reinicia para desactivar MSAA 4x si estaba activo.";
+    } else {
+        g_vrPerfBoostStatus =
+            "Aplicado en sesion (escala 85%), pero no se pudo escribir Config.toml.";
+    }
+    return saved;
+}
+
+void DrawVrPerfBoostControl() {
+    ImGui::PushID("VrPerfBoost");
+    ImGui::SeparatorText("Rendimiento VR");
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.11f, 0.64f, 0.38f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.15f, 0.74f, 0.45f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.08f, 0.54f, 0.31f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+    const float btnH = ImGui::GetFrameHeight() * 1.28f;
+    if (ImGui::Button("Modo Fluido VR (80/90 FPS)", ImVec2(0.0f, btnH))) {
+        ApplyVrFluidoPerformanceBoost();
+    }
+    ImGui::PopStyleColor(4);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "Desactiva MSAA 4x, ajusta render_scale a 85%% en vivo y activa\n"
+            "gx_overlap_frames, deindex_vertices, geometry_cache_mb = 32 y native_vertex_input.");
+    }
+    ImGui::TextDisabled("MSAA 4x Off | Escala 85%% | GX Overlap + Geometry Cache 32 MB");
+    if (!g_vrPerfBoostStatus.empty()) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(Scaled(360.0f), ImGui::GetContentRegionAvail().x));
+        ImGui::TextColored(ImVec4(0.12f, 0.72f, 0.38f, 1.0f), "%s", g_vrPerfBoostStatus.c_str());
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::PopID();
+}
+
 // The VR settings live in their own top-bar menu: they are a self-contained
 // group, and keeping them out of Graphics stops that menu from running off the
 // bottom of the screen.
@@ -1793,6 +1967,8 @@ void DrawVrSettings() {
             ImGui::TextWrapped("The OpenXR runtime does not provide the clock conversion needed for interpolation.");
         }
     }
+
+    DrawVrPerfBoostControl();
 
     ImGui::Separator();
     if (ImGui::Combo("Desktop view", &g_vrMirrorView, kVrMirrorViewLabels.data(),
@@ -2229,6 +2405,134 @@ void DrawDiagnosticsSettings() {
     }
 }
 
+void DrawPartnerTvControls(bool livePush = true) {
+    ImGui::PushID("PartnerTvControls");
+    ImGui::SeparatorText("TV 3D del Companero / Pantalla Movible (VR)");
+
+    const float modeBtnH = ImGui::GetFrameHeight() * 1.25f;
+    const auto drawModeButton = [&](const char* label, int modeValue, bool sameLine) {
+        if (sameLine) {
+            ImGui::SameLine();
+        }
+        const bool selected = (g_partnerTvMode == modeValue);
+        if (selected) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.06f, 0.56f, 0.88f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.12f, 0.65f, 0.96f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.04f, 0.48f, 0.78f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        }
+        const bool clicked = ImGui::Button(label, ImVec2(0.0f, modeBtnH));
+        if (selected) {
+            ImGui::PopStyleColor(4);
+        }
+        if (clicked) {
+            g_partnerTvMode = modeValue;
+            if (livePush) {
+                PushPartnerTvToAurora(false);
+            }
+            SavePartnerTvConfig();
+        }
+    };
+
+    drawModeButton("Apagado", 0, false);
+    drawModeButton("TV Proyector 3D (Mundo)", 1, true);
+    drawModeButton("Flotante Movible", 2, true);
+
+    ImGui::Spacing();
+    ImGui::TextDisabled("Posicion rapida (1 clic):");
+    const float presetH = ImGui::GetFrameHeight() * 1.15f;
+    const float regionMaxX = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+    const float spacingX = ImGui::GetStyle().ItemSpacing.x;
+    const auto drawPreset = [&](const char* label, int modeVal, float x, float y, float dist, float w, float op,
+                                bool first) {
+        if (!first) {
+            const float needed =
+                ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f + spacingX;
+            const float nextX = ImGui::GetItemRectMax().x + needed;
+            if (nextX <= regionMaxX) {
+                ImGui::SameLine();
+            }
+        }
+        if (ImGui::Button(label, ImVec2(0.0f, presetH))) {
+            g_partnerTvMode = modeVal;
+            g_partnerTvOffsetX = x;
+            g_partnerTvOffsetY = y;
+            g_partnerTvDistance = dist;
+            g_partnerTvWidth = w;
+            g_partnerTvOpacity = op;
+            if (livePush) {
+                PushPartnerTvToAurora(false);
+            }
+            SavePartnerTvConfig();
+        }
+    };
+
+    drawPreset("Arriba-Izq", 2, -0.62f, 0.38f, 1.80f, 0.72f, 0.55f, true);
+    drawPreset("Arriba-Der", 2, 0.62f, 0.38f, 1.80f, 0.72f, 0.55f, false);
+    drawPreset("Abajo-Izq", 2, -0.58f, -0.34f, 1.75f, 0.68f, 0.55f, false);
+    drawPreset("Abajo-Der", 2, 0.58f, -0.34f, 1.75f, 0.68f, 0.55f, false);
+    drawPreset("Proyector Arena", 1, 0.00f, 0.95f, 3.20f, 1.75f, 0.90f, false);
+
+    ImGui::Spacing();
+    const float sliderW = std::min(ImGui::GetContentRegionAvail().x * 0.58f, Scaled(260.0f));
+    bool liveChanged = false;
+    bool commitSave = false;
+
+    int opacityPercent = static_cast<int>(std::lround(g_partnerTvOpacity * 100.0f));
+    ImGui::SetNextItemWidth(sliderW);
+    if (ImGui::SliderInt("Opacidad (%)", &opacityPercent, 15, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+        g_partnerTvOpacity = static_cast<float>(opacityPercent) / 100.0f;
+        liveChanged = true;
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        commitSave = true;
+    }
+
+    ImGui::SetNextItemWidth(sliderW);
+    if (ImGui::SliderFloat("Posicion Horizontal (X)", &g_partnerTvOffsetX, -1.80f, 1.80f, "%.2f m",
+                           ImGuiSliderFlags_AlwaysClamp)) {
+        liveChanged = true;
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        commitSave = true;
+    }
+
+    ImGui::SetNextItemWidth(sliderW);
+    if (ImGui::SliderFloat("Posicion Vertical (Y)", &g_partnerTvOffsetY, -1.00f, 1.40f, "%.2f m",
+                           ImGuiSliderFlags_AlwaysClamp)) {
+        liveChanged = true;
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        commitSave = true;
+    }
+
+    ImGui::SetNextItemWidth(sliderW);
+    if (ImGui::SliderFloat("Distancia (m)", &g_partnerTvDistance, 0.80f, 4.80f, "%.2f m",
+                           ImGuiSliderFlags_AlwaysClamp)) {
+        liveChanged = true;
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        commitSave = true;
+    }
+
+    ImGui::SetNextItemWidth(sliderW);
+    if (ImGui::SliderFloat("Tama\xC3\xB1o (m)", &g_partnerTvWidth, 0.35f, 2.40f, "%.2f m",
+                           ImGuiSliderFlags_AlwaysClamp)) {
+        liveChanged = true;
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
+        commitSave = true;
+    }
+
+    if (liveChanged && livePush) {
+        PushPartnerTvToAurora(false);
+    }
+    if (commitSave) {
+        SavePartnerTvConfig();
+    }
+    ImGui::PopID();
+}
+
 // Multiplayer (Netplay) menu: the live lockstep status, plus the [netplay]
 // section of Config.toml as it will be read on the next launch. Editing the
 // controls below never touches the running session (the UDP socket, ports
@@ -2286,6 +2590,8 @@ void DrawNetplaySettings() {
                           "inputs, or non-deterministic floating point). Both peers must run the\n"
                           "same build.");
     }
+
+    DrawPartnerTvControls(/*livePush=*/true);
 
     ImGui::SeparatorText("Settings (apply on restart)");
     ImGui::Checkbox("Show Wuhu Multiplayer Lobby on startup", &g_netplayShowLobby);
@@ -2825,7 +3131,7 @@ ImGuiContext* CreateVrSettingsPanelContext() {
     ImFontConfig font;
     font.SizePixels = 13.0f * mkw::vr::kSettingsPanelUiScale;
     io.Fonts->AddFontDefault(&font);
-    g_wuhuVrFont = TryAddWuhuFont(io.Fonts, 36.0f);
+    g_wuhuVrFont = TryAddWuhuFont(io.Fonts, 40.0f);
     unsigned char* pixels = nullptr;
     int width = 0;
     int height = 0;
@@ -3070,7 +3376,7 @@ struct LobbyState {
     int playerCount = 2;
     int inputDelay = 2;
     bool showLobby = true;
-    uint32_t desyncInterval = 30;
+    uint32_t desyncInterval = 300;
     std::string userDataDir;
 
     bool configModalOpen = false;
@@ -3145,6 +3451,105 @@ void EnsureBackdropTextureLoaded() {
     }
     RT_LOG(RT_TAG_RUNTIME) << "[lobby] wuhu_lobby_bg.bmp not found; using Wuhu tropical sky gradient fallback"
                            << std::endl;
+}
+
+void EnsureEmblemTextureLoaded() {
+    if (g_wuhuEmblemLoadedAttempted) {
+        return;
+    }
+    g_wuhuEmblemLoadedAttempted = true;
+
+    std::vector<std::filesystem::path> candidates;
+    const auto addDir = [&candidates](const std::filesystem::path& dir) {
+        candidates.push_back(dir / "wuhu_emblem_rgba.bmp");
+        candidates.push_back(dir / "wuhu_emblem.bmp");
+    };
+    if (const auto exeDir = RuntimeConfigFile::ExecutableDirectory()) {
+        addDir(*exeDir);
+    }
+    addDir(RuntimeConfigFile::ApplicationDataDirectory());
+    candidates.push_back(std::filesystem::path("wuhu_emblem_rgba.bmp"));
+    candidates.push_back(std::filesystem::path("wuhu_emblem.bmp"));
+
+    std::error_code ec;
+    for (const auto& candidate : candidates) {
+        if (!std::filesystem::is_regular_file(candidate, ec)) {
+            continue;
+        }
+        const std::string utf8 = RuntimeConfigFile::PathToUtf8(candidate);
+        SDL_Surface* raw = SDL_LoadBMP(utf8.c_str());
+        if (raw == nullptr) {
+            RT_LOG(RT_TAG_RUNTIME) << "[lobby] SDL_LoadBMP failed for emblem " << utf8 << ": " << SDL_GetError()
+                                   << std::endl;
+            continue;
+        }
+        SDL_Surface* rgba = SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32);
+        SDL_DestroySurface(raw);
+        if (rgba == nullptr) {
+            RT_LOG(RT_TAG_RUNTIME) << "[lobby] SDL_ConvertSurface(RGBA32) failed for emblem: " << SDL_GetError()
+                                   << std::endl;
+            continue;
+        }
+        const uint32_t w = static_cast<uint32_t>(rgba->w);
+        const uint32_t h = static_cast<uint32_t>(rgba->h);
+        if (w > 0 && h > 0 && rgba->pixels != nullptr) {
+            const uint32_t rowBytes = w * 4u;
+            std::vector<uint8_t> packed(static_cast<size_t>(rowBytes) * static_cast<size_t>(h));
+            const auto* src = static_cast<const uint8_t*>(rgba->pixels);
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(packed.data() + static_cast<size_t>(y) * rowBytes,
+                            src + static_cast<size_t>(y) * static_cast<size_t>(rgba->pitch), rowBytes);
+            }
+
+            // Detect whether the BMP already carried an alpha channel with transparency;
+            // if opaque (e.g., 24-bit BMP), apply smooth-feathered magenta (#FF00FF) chroma-key.
+            bool hasExistingAlpha = false;
+            const size_t pixelCount = static_cast<size_t>(w) * static_cast<size_t>(h);
+            for (size_t i = 0; i < pixelCount; ++i) {
+                if (packed[i * 4u + 3u] < 250u) {
+                    hasExistingAlpha = true;
+                    break;
+                }
+            }
+            if (!hasExistingAlpha) {
+                for (size_t i = 0; i < pixelCount; ++i) {
+                    uint8_t& r = packed[i * 4u + 0u];
+                    uint8_t& g = packed[i * 4u + 1u];
+                    uint8_t& b = packed[i * 4u + 2u];
+                    uint8_t& a = packed[i * 4u + 3u];
+                    if (r > 215u && g < 55u && b > 215u) {
+                        r = 0u;
+                        g = 0u;
+                        b = 0u;
+                        a = 0u;
+                    } else if (r > 155u && b > 155u && g < 130u) {
+                        const int minRB = static_cast<int>(std::min(r, b));
+                        const int magentaExcess = minRB - static_cast<int>(g);
+                        if (magentaExcess > 60) {
+                            const float keep = std::clamp((175.0f - static_cast<float>(magentaExcess)) / 115.0f,
+                                                          0.0f, 1.0f);
+                            const float despill = 1.0f - keep;
+                            r = static_cast<uint8_t>(std::clamp(
+                                std::lround(static_cast<float>(r) * keep + static_cast<float>(g) * despill), 0L, 255L));
+                            b = static_cast<uint8_t>(std::clamp(
+                                std::lround(static_cast<float>(b) * keep + static_cast<float>(g) * despill), 0L, 255L));
+                            a = static_cast<uint8_t>(std::clamp(std::lround(keep * 255.0f), 0L, 255L));
+                        }
+                    }
+                }
+            }
+
+            g_wuhuEmblemTexture = aurora_imgui_add_texture(w, h, packed.data());
+            g_wuhuEmblemWidth = w;
+            g_wuhuEmblemHeight = h;
+            RT_LOG(RT_TAG_RUNTIME) << "[lobby] Loaded Wuhu emblem " << utf8 << " (" << w << "x" << h
+                                   << ", chromaKey=" << (hasExistingAlpha ? "off" : "magenta") << ")" << std::endl;
+        }
+        SDL_DestroySurface(rgba);
+        if (g_wuhuEmblemTexture != 0) {
+            return;
+        }
+    }
 }
 
 void AddRoundedRectGradientV(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding,
@@ -3227,6 +3632,39 @@ void DrawBackdrop(ImDrawList* dl, ImVec2 vpPos, ImVec2 vpSize, double timeSec) {
     dl->AddRectFilledMultiColor(ImVec2(vpPos.x, horizonY - 22.0f), ImVec2(vpEnd.x, horizonY + 18.0f),
                                 IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0),
                                 IM_COL32(221, 249, 255, 110), IM_COL32(221, 249, 255, 110));
+}
+
+void DrawWuhuScenicBackdropOnly(double nowSec) {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const ImVec2 vpPos = viewport->Pos;
+    const ImVec2 vpSize = viewport->Size;
+    const ImVec2 vpEnd(vpPos.x + vpSize.x, vpPos.y + vpSize.y);
+
+    ImGui::SetNextWindowPos(vpPos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(vpSize, ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    constexpr ImGuiWindowFlags kBackdropFlags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus |
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+    if (ImGui::Begin("##WuhuScenicBackdropOnly", nullptr, kBackdropFlags)) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        DrawBackdrop(dl, vpPos, vpSize, nowSec);
+        // Subtle warm tropical sunlight glow across the upper sky
+        const float sunPulse = 0.92f + 0.08f * std::sin(static_cast<float>(nowSec) * 0.7f);
+        const ImVec2 sunCenter(vpPos.x + vpSize.x * 0.80f, vpPos.y + vpSize.y * 0.16f);
+        const float sunBaseR = std::min(vpSize.x, vpSize.y) * 0.24f * sunPulse;
+        dl->AddCircleFilled(sunCenter, sunBaseR * 1.45f, IM_COL32(255, 246, 214, 18), 40);
+        dl->AddCircleFilled(sunCenter, sunBaseR * 0.90f, IM_COL32(255, 248, 224, 28), 36);
+        dl->AddCircleFilled(sunCenter, sunBaseR * 0.42f, IM_COL32(255, 252, 238, 38), 32);
+        dl->AddRectFilledMultiColor(vpPos, ImVec2(vpEnd.x, vpPos.y + vpSize.y * 0.28f),
+                                    IM_COL32(255, 244, 205, 24), IM_COL32(255, 240, 190, 38),
+                                    IM_COL32(255, 244, 205, 0), IM_COL32(255, 244, 205, 0));
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
 }
 
 void DrawOutlinedTitle(ImDrawList* dl, ImFont* font, float fontSize, ImVec2 pos,
@@ -3459,8 +3897,8 @@ bool DrawWuhuGlossPill(ImDrawList* dl, ImFont* font, const char* id, ImVec2 pos,
 
     if (hasText) {
         const bool hasSub = (subtitle != nullptr && *subtitle != '\0');
-        const float titleSize = std::clamp(h * (hasSub ? 0.34f : 0.44f), 12.5f, 27.0f * s);
-        const float subSize = std::clamp(h * 0.23f, 11.0f, 17.5f * s);
+        const float titleSize = std::clamp(h * (hasSub ? 0.34f : 0.44f), 12.5f, 30.0f * s);
+        const float subSize = std::clamp(h * 0.23f, 11.0f, 20.0f * s);
         const ImVec2 titleSz = font->CalcTextSizeA(titleSize, FLT_MAX, 0.0f, title);
         const ImVec2 subSz = hasSub ? font->CalcTextSizeA(subSize, FLT_MAX, 0.0f, subtitle) : ImVec2(0.0f, 0.0f);
         const float textRight = p1.x - 14.0f * s;
@@ -3540,12 +3978,14 @@ void StartPassiveLobbyDiscovery(const LobbyState& st) {
 }
 
 void DrawLobbyModalSheet(ImDrawList* dl, ImFont* font, LobbyState& st,
-                         ImVec2 panelPos, ImVec2 panelSize, float s, double nowSec) {
+                         ImVec2 panelPos, ImVec2 panelSize, bool isVrPanel, float s, double nowSec) {
     const ImVec2 panelEnd(panelPos.x + panelSize.x, panelPos.y + panelSize.y);
     dl->AddRectFilled(panelPos, panelEnd, IM_COL32(10, 56, 102, 132), 20.0f * s);
 
-    const float modalW = std::clamp(panelSize.x * 0.72f, std::min(panelSize.x - 20.0f, 520.0f), 880.0f);
-    const float modalH = std::clamp(panelSize.y * 0.84f, std::min(panelSize.y - 20.0f, 355.0f), 740.0f);
+    const float modalW = std::clamp(panelSize.x * (isVrPanel ? 0.80f : 0.72f),
+                                    std::min(panelSize.x - 20.0f, 520.0f), isVrPanel ? 1140.0f : 880.0f);
+    const float modalH = std::clamp(panelSize.y * (isVrPanel ? 0.88f : 0.86f),
+                                    std::min(panelSize.y - 20.0f, 360.0f), isVrPanel ? 920.0f : 760.0f);
     const ImVec2 m0(panelPos.x + (panelSize.x - modalW) * 0.5f, panelPos.y + (panelSize.y - modalH) * 0.5f);
     const ImVec2 m1(m0.x + modalW, m0.y + modalH);
     const float rounding = 18.0f * s;
@@ -3563,7 +4003,7 @@ void DrawLobbyModalSheet(ImDrawList* dl, ImFont* font, LobbyState& st,
     const float headerH = 38.0f * s;
     const float titleFont = std::max(14.5f, 21.0f * s);
     dl->AddText(font, titleFont, ImVec2(m0.x + pad, m0.y + pad * 0.85f), kResortBlue,
-                "IP / Tailscale y Configuracion de Puertos");
+                "Configuracion, Red y TV 3D del Companero");
     const float closeSz = 30.0f * s;
     if (DrawWuhuGlossPill(dl, font, "##ModalCloseX",
                           ImVec2(m1.x - pad - closeSz, m0.y + pad * 0.65f), ImVec2(closeSz, closeSz),
@@ -3585,6 +4025,9 @@ void DrawLobbyModalSheet(ImDrawList* dl, ImFont* font, LobbyState& st,
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.95f, 1.0f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.68f, 0.90f, 1.0f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.80f, 0.98f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImGui::ColorConvertU32ToFloat4(kResortBlue));
+    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImGui::ColorConvertU32ToFloat4(kHeroBot));
+    ImGui::PushStyleColor(ImGuiCol_Separator, ImGui::ColorConvertU32ToFloat4(kAquaRim));
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f * s);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s, 5.0f * s));
@@ -3680,6 +4123,11 @@ void DrawLobbyModalSheet(ImDrawList* dl, ImFont* font, LobbyState& st,
 
     ImGui::Checkbox("Mostrar este Lobby al iniciar el juego", &st.showLobby);
 
+    ImGui::Spacing();
+    DrawPartnerTvControls(/*livePush=*/false);
+    ImGui::Spacing();
+    DrawVrPerfBoostControl();
+
     if (!st.modalFeedback.empty()) {
         ImGui::Spacing();
         ImGui::TextColored(st.modalFeedbackError ? ImVec4(0.84f, 0.22f, 0.22f, 1.0f)
@@ -3689,7 +4137,7 @@ void DrawLobbyModalSheet(ImDrawList* dl, ImFont* font, LobbyState& st,
     ImGui::EndChild();
 
     ImGui::PopStyleVar(4);
-    ImGui::PopStyleColor(10);
+    ImGui::PopStyleColor(13);
 
     // Bottom glossy action pills
     const float btnY = m1.y - footerH + 4.0f * s;
@@ -3734,7 +4182,9 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     const ImVec2 vpPos = viewport->Pos;
     const ImVec2 vpSize = viewport->Size;
-    const float s = std::clamp(std::min(vpSize.x / 1280.0f, vpSize.y / 720.0f), 0.65f, 1.50f);
+    const float s = isVrPanel
+                        ? std::clamp(std::min(vpSize.x / 1060.0f, vpSize.y / 760.0f), 0.72f, 1.48f)
+                        : std::clamp(std::min(vpSize.x / 1280.0f, vpSize.y / 720.0f), 0.65f, 1.50f);
     ImFont* font = isVrPanel ? (g_wuhuVrFont ? g_wuhuVrFont : ImGui::GetFont())
                              : (g_wuhuDesktopFont ? g_wuhuDesktopFont : ImGui::GetFont());
 
@@ -3746,7 +4196,7 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
     constexpr ImGuiWindowFlags kCanvasFlags =
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
         ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar |
-        ImGuiWindowFlags_NoScrollWithMouse;
+        ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground;
     if (!ImGui::Begin(isVrPanel ? "##WuhuLobbyVr" : "##WuhuLobbyDesktop", nullptr, kCanvasFlags)) {
         ImGui::End();
         ImGui::PopStyleColor();
@@ -3755,21 +4205,25 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
     }
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    DrawBackdrop(dl, vpPos, vpSize, nowSec);
+    // In VR, the scenic Wuhu Island vista lives on the wide background VirtualScreen behind this
+    // floating panel, so leave the area outside the rounded frosted-aqua glass card 100% transparent.
+    if (!isVrPanel) {
+        DrawBackdrop(dl, vpPos, vpSize, nowSec);
+    }
 
-    // Floating Frosted-Aqua Glass Main Panel
-    const float marginX = std::max(14.0f, vpSize.x * 0.032f);
-    const float marginY = std::max(12.0f, vpSize.y * 0.032f);
+    // Floating Frosted-Aqua Glass Main Panel (~96% of 1440x1080 VR panel with 18px drop-shadow margin)
+    const float marginX = isVrPanel ? 18.0f : std::max(14.0f, vpSize.x * 0.032f);
+    const float marginY = isVrPanel ? 18.0f : std::max(12.0f, vpSize.y * 0.032f);
     const ImVec2 panelPos(vpPos.x + marginX, vpPos.y + marginY);
     const ImVec2 panelSize(vpSize.x - marginX * 2.0f, vpSize.y - marginY * 2.0f);
     const ImVec2 panelEnd(panelPos.x + panelSize.x, panelPos.y + panelSize.y);
     const float panelRounding = 22.0f * s;
 
-    AddSoftDropShadow(dl, panelPos, panelEnd, panelRounding, s * 1.4f);
+    AddSoftDropShadow(dl, panelPos, panelEnd, panelRounding, s * (isVrPanel ? 1.15f : 1.4f));
     AddRoundedRectGradientV(dl, panelPos, panelEnd, panelRounding,
-                            IM_COL32(242, 252, 255, 228),
-                            kFrostedGlassBg,
-                            IM_COL32(210, 240, 252, 224));
+                            IM_COL32(242, 252, 255, isVrPanel ? 236 : 228),
+                            isVrPanel ? IM_COL32(235, 249, 255, 232) : kFrostedGlassBg,
+                            IM_COL32(210, 240, 252, isVrPanel ? 232 : 224));
     // Soft top glass sheen across main board
     AddRoundedRectGradientV(dl, ImVec2(panelPos.x + 3.0f * s, panelPos.y + 3.0f * s),
                             ImVec2(panelEnd.x - 3.0f * s, panelPos.y + panelSize.y * 0.16f),
@@ -3791,28 +4245,47 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
     // ------------------------------------------------------------------------
     // 1. HEADER BAR
     // ------------------------------------------------------------------------
-    const float headerH = std::clamp(panelSize.y * 0.125f, 44.0f, 82.0f);
-    const float headerY = panelPos.y + pad * 0.75f;
-    const float logoFontSize = std::clamp(headerH * 0.56f, 18.0f, 38.0f);
-    const char* kLogo = "ViiSports Resort VR";
-    const ImVec2 logoSz = font->CalcTextSizeA(logoFontSize, FLT_MAX, 0.0f, kLogo);
-    const float logoY = headerY + (headerH - logoSz.y) * 0.5f;
-    DrawOutlinedTitle(dl, font, logoFontSize, ImVec2(innerX, logoY),
-                      kResortBlue, kWhite, IM_COL32(11, 102, 212, 85), kLogo, std::max(1.5f, 2.2f * s));
+    const float headerH = isVrPanel ? std::clamp(panelSize.y * 0.105f, 64.0f, 98.0f)
+                                    : std::clamp(panelSize.y * 0.125f, 44.0f, 82.0f);
+    const float headerY = panelPos.y + pad * 0.72f;
+    float badgeX = innerX;
+    if (g_wuhuEmblemTexture != 0 && g_wuhuEmblemWidth > 0 && g_wuhuEmblemHeight > 0) {
+        const float aspect = static_cast<float>(g_wuhuEmblemWidth) / static_cast<float>(g_wuhuEmblemHeight);
+        const float maxEmbH = headerH * 1.06f;
+        const float maxEmbW = innerW * 0.36f;
+        float embH = maxEmbH;
+        float embW = embH * aspect;
+        if (embW > maxEmbW) {
+            embW = maxEmbW;
+            embH = embW / std::max(0.1f, aspect);
+        }
+        const ImVec2 e0(innerX, headerY + (headerH - embH) * 0.5f);
+        const ImVec2 e1(e0.x + embW, e0.y + embH);
+        dl->AddImage(g_wuhuEmblemTexture, e0, e1, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                     IM_COL32(255, 255, 255, 255));
+        badgeX = e1.x + 12.0f * s;
+    } else {
+        const float logoFontSize = std::clamp(headerH * 0.56f, 18.0f, isVrPanel ? 48.0f : 38.0f);
+        const char* kLogo = "ViiSports Resort VR";
+        const ImVec2 logoSz = font->CalcTextSizeA(logoFontSize, FLT_MAX, 0.0f, kLogo);
+        const float logoY = headerY + (headerH - logoSz.y) * 0.5f;
+        DrawOutlinedTitle(dl, font, logoFontSize, ImVec2(innerX, logoY),
+                          kResortBlue, kWhite, IM_COL32(11, 102, 212, 85), kLogo, std::max(1.5f, 2.2f * s));
+        badgeX = innerX + logoSz.x + 12.0f * s;
+    }
 
-    const float badgeFontSize = std::max(11.0f, 13.0f * s);
-    const float badgeX = innerX + logoSz.x + 12.0f * s;
+    const float badgeFontSize = std::max(11.0f, 13.5f * s);
     const float badgeY = headerY + (headerH - (badgeFontSize + 8.0f * s)) * 0.5f;
     DrawWuhuBadge(dl, font, ImVec2(badgeX, badgeY), "MULTIJUGADOR",
                   kHeroTop, kHeroBot, kWhite, badgeFontSize, s);
 
     // Right side of header: Exit, Config/Puertos, Device/LAN status pill
-    const float hdrBtnH = std::clamp(headerH * 0.72f, 30.0f, 48.0f);
+    const float hdrBtnH = std::clamp(headerH * 0.72f, 30.0f, isVrPanel ? 58.0f : 48.0f);
     const float hdrBtnY = headerY + (headerH - hdrBtnH) * 0.5f;
     const float exitW = std::max(72.0f, 92.0f * s);
     const float cfgLabelW =
-        font->CalcTextSizeA(std::max(12.0f, 16.0f * (s * 0.82f)), FLT_MAX, 0.0f, "Config / Puertos").x;
-    const float cfgW = std::max(146.0f, std::max(176.0f * s, cfgLabelW + hdrBtnH + 26.0f * s));
+        font->CalcTextSizeA(std::clamp(hdrBtnH * 0.42f, 13.0f, 34.0f), FLT_MAX, 0.0f, "Config / Puertos").x;
+    const float cfgW = std::max(168.0f, std::max(198.0f * s, cfgLabelW + hdrBtnH + 34.0f * s));
     const float exitX = innerX + innerW - exitW;
     const float cfgX = exitX - 8.0f * s - cfgW;
 
@@ -3862,7 +4335,8 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
     // ------------------------------------------------------------------------
     // 3. BOTTOM 10-CHANNEL NATIVE GLOSSY DIAL (reserved first so middle fits cleanly)
     // ------------------------------------------------------------------------
-    const float dialH = std::clamp(panelSize.y * 0.225f, 84.0f, 164.0f);
+    const float dialH = isVrPanel ? std::clamp(panelSize.y * 0.172f, 158.0f, 185.0f)
+                                  : std::clamp(panelSize.y * 0.225f, 92.0f, 175.0f);
     const float dialY = panelEnd.y - pad * 0.85f - dialH;
     const ImVec2 dial0(innerX, dialY);
     const ImVec2 dial1(innerX + innerW, dialY + dialH);
@@ -3877,14 +4351,14 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                 IM_COL32(94, 205, 245, 175), dialRounding - 1.5f, 0, 1.0f);
 
     const float dialPad = 10.0f * s;
-    const float dialHdrH = std::max(22.0f, 26.0f * s);
-    const float dialHdrFont = std::max(12.0f, 15.5f * s);
-    dl->AddText(font, dialHdrFont, ImVec2(dial0.x + dialPad, dial0.y + dialPad * 0.7f),
+    const float dialHdrH = std::max(24.0f, 27.0f * s);
+    const float dialHdrFont = std::max(12.5f, 16.0f * s);
+    dl->AddText(font, dialHdrFont, ImVec2(dial0.x + dialPad, dial0.y + dialPad * 0.65f),
                 kTextHeaderCyan, "Canales 1 - 10 | Estado y Ping Rapido");
 
     // Right controls in dial header: [Quick Join Waiting Channel CTA] + [Ping] + [Custom badge]
-    const float smallBtnH = std::max(22.0f, 25.0f * s);
-    const float smallBtnY = dial0.y + dialPad * 0.45f;
+    const float smallBtnH = std::max(24.0f, 27.0f * s);
+    const float smallBtnY = dial0.y + dialPad * 0.42f;
     char customBadgeText[32];
     if (st.useCustomPorts) {
         std::snprintf(customBadgeText, sizeof(customBadgeText), "Custom :%d", st.customLocalPort);
@@ -3996,7 +4470,7 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
             txtC = IM_COL32(12, 54, 96, 255);
             const unsigned maxP = ch.max_players > 0 ? ch.max_players : 2u;
             if (ch.ping_ms > 0) {
-                std::snprintf(line2, sizeof(line2), "%u/%u %ums", ch.current_players, maxP, ch.ping_ms);
+                std::snprintf(line2, sizeof(line2), "%u/%u \xC2\xB7 %ums", ch.current_players, maxP, ch.ping_ms);
             } else {
                 std::snprintf(line2, sizeof(line2), "%u/%u Esp.", ch.current_players, maxP);
             }
@@ -4034,20 +4508,47 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
 
         char chTitle[12];
         std::snprintf(chTitle, sizeof(chTitle), "CH %u", i + 1u);
-        const float chTitleFont = std::clamp(stripH * 0.32f, 11.5f, 17.5f);
-        const float chSubFont = std::clamp(stripH * 0.23f, 10.0f, 13.5f);
-        const ImVec2 tSz = font->CalcTextSizeA(chTitleFont, FLT_MAX, 0.0f, chTitle);
-        const ImVec2 sSz = font->CalcTextSizeA(chSubFont, FLT_MAX, 0.0f, line2);
-        const float dotR = std::max(3.0f, 3.8f * s);
+        float chTitleFont = isVrPanel ? std::clamp(stripH * 0.25f, 15.0f, 25.0f)
+                                      : std::clamp(stripH * 0.30f, 11.5f, 20.0f);
+        float chSubFont = isVrPanel ? std::clamp(stripH * 0.18f, 12.5f, 18.5f)
+                                    : std::clamp(stripH * 0.22f, 10.0f, 15.0f);
+        const float dotR = isVrPanel ? std::max(4.5f, 4.4f * s) : std::max(3.2f, 3.8f * s);
+        ImVec2 tSz = font->CalcTextSizeA(chTitleFont, FLT_MAX, 0.0f, chTitle);
+        const float maxRow1W = std::max(24.0f, chW - 10.0f);
+        if (dotR * 2.0f + 5.0f * s + tSz.x > maxRow1W) {
+            chTitleFont *= maxRow1W / std::max(1.0f, dotR * 2.0f + 5.0f * s + tSz.x);
+            tSz = font->CalcTextSizeA(chTitleFont, FLT_MAX, 0.0f, chTitle);
+        }
+        ImVec2 sSz = font->CalcTextSizeA(chSubFont, FLT_MAX, 0.0f, line2);
+        const float maxSubW = std::max(24.0f, chW - 14.0f);
+        if (sSz.x > maxSubW) {
+            chSubFont *= maxSubW / std::max(1.0f, sSz.x);
+            sSz = font->CalcTextSizeA(chSubFont, FLT_MAX, 0.0f, line2);
+        }
 
         dl->PushClipRect(ImVec2(p0.x + 2.0f, p0.y + 2.0f), ImVec2(p1.x - 2.0f, p1.y - 2.0f), true);
-        const float row1W = dotR * 2.0f + 4.0f * s + tSz.x;
-        const float row1X = p0.x + (chW - row1W) * 0.5f;
-        const float row1Y = p0.y + stripH * 0.16f;
-        dl->AddCircleFilled(ImVec2(row1X + dotR, row1Y + tSz.y * 0.5f), dotR, dotC, 12);
-        dl->AddText(font, chTitleFont, ImVec2(row1X + dotR * 2.0f + 4.0f * s, row1Y), txtC, chTitle);
+        const float row1W = dotR * 2.0f + 5.0f * s + tSz.x;
+        const float row1X = p0.x + std::max(4.0f, (chW - row1W) * 0.5f);
+        const float row1Y = p0.y + stripH * 0.14f;
+        const ImVec2 dotCPos(row1X + dotR, row1Y + tSz.y * 0.5f);
+        const ImU32 dotGlowCol = (dotC & 0x00FFFFFFu) | (105u << 24);
+        dl->AddCircleFilled(dotCPos, dotR * 1.85f, dotGlowCol, 16);
+        dl->AddCircleFilled(dotCPos, dotR, dotC, 14);
+        dl->AddCircleFilled(ImVec2(dotCPos.x - dotR * 0.25f, dotCPos.y - dotR * 0.28f),
+                            std::max(1.0f, dotR * 0.32f), IM_COL32(255, 255, 255, 210), 8);
+        dl->AddText(font, chTitleFont, ImVec2(row1X + dotR * 2.0f + 5.0f * s, row1Y), txtC, chTitle);
+
+        // Crisp glowing status pill inside the lower half of each channel tile
+        const float pillPadX = std::max(5.0f, 7.0f * s);
+        const float pillPadY = std::max(2.0f, 3.0f * s);
+        const float stPillW = std::min(chW - 8.0f, sSz.x + pillPadX * 2.0f);
+        const float stPillH = std::min(stripH * 0.42f, sSz.y + pillPadY * 2.0f);
+        const ImVec2 sp0(p0.x + (chW - stPillW) * 0.5f, p0.y + stripH * 0.53f);
+        const ImVec2 sp1(sp0.x + stPillW, sp0.y + stPillH);
+        dl->AddRectFilled(sp0, sp1, IM_COL32(255, 255, 255, 195), stPillH * 0.5f);
+        dl->AddRect(sp0, sp1, (dotC & 0x00FFFFFFu) | (180u << 24), stPillH * 0.5f, 0, std::max(1.0f, 1.3f * s));
         dl->AddText(font, chSubFont,
-                    ImVec2(p0.x + std::max(2.0f, (chW - sSz.x) * 0.5f), p0.y + stripH * 0.56f),
+                    ImVec2(sp0.x + (stPillW - sSz.x) * 0.5f, sp0.y + (stPillH - sSz.y) * 0.5f),
                     txtC, line2);
         dl->PopClipRect();
 
@@ -4207,7 +4708,7 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         const float leftW = innerW * 0.34f;
         const float colGap = 16.0f * s;
         const float pillGap = 12.0f * s;
-        const float pillH = std::clamp((midH - pillGap * 2.0f) / 3.0f, 48.0f, 128.0f);
+        const float pillH = std::clamp((midH - pillGap * 2.0f) / 3.0f, 48.0f, isVrPanel ? 168.0f : 128.0f);
         const float totalPillsH = pillH * 3.0f + pillGap * 2.0f;
         const float leftStartY = midTopY + std::max(0.0f, (midH - totalPillsH) * 0.5f);
 
@@ -4340,7 +4841,7 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                             kTextSlate, kEmptyTip);
         } else {
             const float rowW = std::max(160.0f, ImGui::GetContentRegionAvail().x - 4.0f);
-            const float rowH = std::clamp(74.0f * s, 56.0f, 92.0f);
+            const float rowH = std::clamp(78.0f * s, 56.0f, isVrPanel ? 116.0f : 92.0f);
             const float rowGap = 8.0f * s;
 
             for (size_t idx = 0; idx < rooms.size(); ++idx) {
@@ -4364,8 +4865,8 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                                                       ? "Build !="
                                                       : (r.state == mkw::netplay::RoomState::InMatch) ? "En Juego"
                                                                                                       : "Llena";
-                const float joinW = std::clamp(rowW * 0.23f, 84.0f, 134.0f);
-                const float joinH = std::clamp(rowH * 0.62f, 32.0f, 48.0f);
+                const float joinW = std::clamp(rowW * 0.24f, 84.0f, isVrPanel ? 180.0f : 134.0f);
+                const float joinH = std::clamp(rowH * 0.62f, 32.0f, isVrPanel ? 62.0f : 48.0f);
                 const ImVec2 joinPos(r1.x - joinW - 10.0f * s, r0.y + (rowH - joinH) * 0.5f);
 
                 char joinId[32];
@@ -4384,8 +4885,8 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                                      ImVec2(textAreaRight, r1.y - 4.0f), true);
 
                 // Top row: Room Name + Channel badge + Platform pill
-                const float nameFont = std::clamp(rowH * 0.28f, 13.0f, 21.0f);
-                const float metaFont = std::clamp(rowH * 0.20f, 11.0f, 15.0f);
+                const float nameFont = std::clamp(rowH * 0.28f, 13.0f, isVrPanel ? 28.0f : 21.0f);
+                const float metaFont = std::clamp(rowH * 0.20f, 11.0f, isVrPanel ? 20.0f : 15.0f);
                 const char* displayName = r.name.empty() ? "Sala Wuhu" : r.name.c_str();
                 const ImVec2 nameSz = font->CalcTextSizeA(nameFont, FLT_MAX, 0.0f, displayName);
                 const float topRowY = r0.y + rowH * 0.16f;
@@ -4450,10 +4951,10 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
     }
 
     // ------------------------------------------------------------------------
-    // 4. MODAL SHEET OVERLAY (IP / Tailscale & Custom Ports)
+    // 4. MODAL SHEET OVERLAY (IP / Tailscale, Partner TV & VR Perf Boost)
     // ------------------------------------------------------------------------
     if (st.configModalOpen && !st.inHandshake) {
-        DrawLobbyModalSheet(dl, font, st, panelPos, panelSize, s, nowSec);
+        DrawLobbyModalSheet(dl, font, st, panelPos, panelSize, isVrPanel, s, nowSec);
     }
 
     ImGui::End();
@@ -4511,6 +5012,8 @@ void DrawLobbyVrPanel(LobbyState& st, double nowSec) {
 
 bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::path& nandRoot) {
     wuhu_lobby::EnsureBackdropTextureLoaded();
+    wuhu_lobby::EnsureEmblemTextureLoaded();
+    PushPartnerTvToAurora(/*forceOff=*/true);
 
 #if !defined(__ANDROID__)
     // Ensure desktop cursor is visible while interacting with the pre-boot lobby.
@@ -4601,8 +5104,14 @@ bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::pat
         if (aurora_begin_frame()) {
             // Ensure Aurora's frame worker finished reading any previous VR panel ImDrawData
             aurora_wait_for_frame_worker();
+            PushPartnerTvToAurora(/*forceOff=*/true);
+            const bool vrActive = mkw::vr::OpenXRIsRunning();
             aurora_imgui_host_frame_begin();
-            wuhu_lobby::DrawWuhuLobbyFrame(st, /*isVrPanel=*/false, nowSec);
+            if (vrActive) {
+                wuhu_lobby::DrawWuhuScenicBackdropOnly(nowSec);
+            } else {
+                wuhu_lobby::DrawWuhuLobbyFrame(st, /*isVrPanel=*/false, nowSec);
+            }
             void* hostImguiFrame = aurora_imgui_host_frame_end();
             wuhu_lobby::DrawLobbyVrPanel(st, nowSec);
             mkw::vr::OpenXRServiceProducerFrameBoundary();
@@ -4816,7 +5325,7 @@ bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::pat
             }
         }
 
-        if (running) {
+        if (running && !mkw::vr::OpenXRIsRunning()) {
             const auto nextFrame = frameStart + std::chrono::milliseconds(16);
             if (Clock::now() < nextFrame) {
                 std::this_thread::sleep_until(nextFrame);
@@ -4877,6 +5386,7 @@ void InitializeRuntimeSettings() noexcept {
     ApplyVrRecordingMode();
     mkw::vr::OpenXRSetControllerMode(static_cast<mkw::vr::OpenXRControllerMode>(g_vrControllerMode));
     ApplyVrHudVirtualScreen();
+    PushPartnerTvToAurora(/*forceOff=*/false);
     aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
     mkw::vr::diagnostics::SetEnabled(g_openxrDiagnosticsLogging);
     g_strapInputAccepted.store(true, std::memory_order_relaxed);
@@ -5023,6 +5533,7 @@ void Draw() noexcept {
     mkw::vr::MkwVRPolicySetStartupCover(StartupScreenVisible());
     DrawStartupScreen();
     DrawVrSettingsPanel();
+    PushPartnerTvToAurora(/*forceOff=*/false);
 }
 
 bool StartupScreenVisible() noexcept {

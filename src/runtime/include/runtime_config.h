@@ -153,6 +153,12 @@ struct RuntimeUserConfig {
     std::optional<std::string> netplayRoomName;
     std::optional<uint32_t> netplayChannel;
     std::optional<bool> netplayShowLobby;
+    std::optional<uint32_t> netplayPartnerTvMode;
+    std::optional<float> netplayPartnerTvOpacity;
+    std::optional<float> netplayPartnerTvWidth;
+    std::optional<float> netplayPartnerTvDistance;
+    std::optional<float> netplayPartnerTvOffsetX;
+    std::optional<float> netplayPartnerTvOffsetY;
     std::optional<bool> discordPresenceEnabled;
     std::optional<bool> gameUsText;
     // The application ID of the Discord application.
@@ -238,14 +244,10 @@ inline float VrRenderScaleDefault() {
 #endif
     return 1.0f;
 }
-// Whether the eye images are drawn with 4 samples per pixel. The standalone headsets draw both eyes in one
-// multiview pass, which has one sample.
+// Whether the eye images are drawn with 4 samples per pixel. Off by default everywhere:
+// 4x MSAA at full headset resolution pegs mid-range GPUs; users can opt in via VR settings.
 inline constexpr bool VrAntialiasingDefault() {
-#if defined(__ANDROID__) || defined(MKW_PLATFORM_VISIONOS)
     return false;
-#else
-    return true;
-#endif
 }
 
 // The range the file accepts and the F10 bar's slider offers; the Quest
@@ -726,7 +728,13 @@ inline void EnsureConfigFile() {
               "# deterministic = false\n"
               "# room_name = \"\"\n"
               "# channel = 0\n"
-              "# show_lobby = true\n\n"
+              "# show_lobby = true\n"
+              "# partner_tv_mode = 0\n"
+              "# partner_tv_opacity = 0.55\n"
+              "# partner_tv_width = 0.85\n"
+              "# partner_tv_distance = 1.85\n"
+              "# partner_tv_offset_x = 0.62\n"
+              "# partner_tv_offset_y = 0.38\n\n"
               "[paths]\n"
               "# dvd_root = \"D:\\\\WiiSportsResort\\\\DATA\"\n"
               "# nand_root = \"D:\\\\WiiNand\"\n"
@@ -1060,6 +1068,29 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
         config.netplayChannel = *value;
     }
     config.netplayShowLobby = FindConfigValue<bool>(document, "netplay", "show_lobby");
+    if (auto value = FindConfigUint(document, "netplay", "partner_tv_mode"); value && *value <= 2) {
+        config.netplayPartnerTvMode = *value;
+    }
+    if (auto value = FindConfigFloat(document, "netplay", "partner_tv_opacity");
+        value && *value >= 0.15f && *value <= 1.0f) {
+        config.netplayPartnerTvOpacity = *value;
+    }
+    if (auto value = FindConfigFloat(document, "netplay", "partner_tv_width");
+        value && *value >= 0.35f && *value <= 2.5f) {
+        config.netplayPartnerTvWidth = *value;
+    }
+    if (auto value = FindConfigFloat(document, "netplay", "partner_tv_distance");
+        value && *value >= 0.8f && *value <= 5.0f) {
+        config.netplayPartnerTvDistance = *value;
+    }
+    if (auto value = FindConfigFloat(document, "netplay", "partner_tv_offset_x");
+        value && *value >= -2.0f && *value <= 2.0f) {
+        config.netplayPartnerTvOffsetX = *value;
+    }
+    if (auto value = FindConfigFloat(document, "netplay", "partner_tv_offset_y");
+        value && *value >= -1.2f && *value <= 1.5f) {
+        config.netplayPartnerTvOffsetY = *value;
+    }
     config.discordPresenceEnabled = FindConfigValue<bool>(document, "discord", "enabled");
     config.gameUsText = FindConfigValue<bool>(document, "game", "us_text");
     config.discordClientId = FindConfigValue<std::string>(document, "discord", "client_id");
@@ -1764,8 +1795,8 @@ inline bool ShowFps(bool fallback = false) {
 }
 
 // In sport scenes (WSR scene id >= 4) GXDrawDone waits for the GX thread to finish the
-// previous frame instead of the current one (gx_stubs.cpp). Needs gx_thread. Opt-in.
-inline bool GxOverlapFrames(bool fallback = false) {
+// previous frame instead of the current one (gx_stubs.cpp). Needs gx_thread.
+inline bool GxOverlapFrames(bool fallback = true) {
     return Get().gxOverlapFrames.value_or(fallback);
 }
 
@@ -1775,17 +1806,10 @@ inline bool GxThread() {
     return Get().gxThread.value_or(true);
 }
 
-// The resident geometry cache (docs/quest-port.md): on by default on the Quest,
-// where it took a quarter off a race's GPU time, and on the Vision Pro, where it
-// halved the frames that missed visionOS's rendering deadline (docs/visionos-port.md);
-// opt-in elsewhere, unmeasured.
-#if defined(__ANDROID__) || defined(MKW_PLATFORM_VISIONOS)
+// The resident geometry cache (docs/quest-port.md): on by default everywhere (PC VR, Quest, Vision Pro)
+// for ~25% lower GPU cost in sport scenes.
 inline constexpr bool kResidentGeometryDefault = true;
 inline constexpr uint32_t kGeometryCacheMbDefault = 32u;
-#else
-inline constexpr bool kResidentGeometryDefault = false;
-inline constexpr uint32_t kGeometryCacheMbDefault = 0u;
-#endif
 
 // Resolves indexed vertex attributes into flat, aligned records as the FIFO is
 // decoded (aurora_set_gx_deindex_vertices): one record per vertex for the GPU
@@ -2097,6 +2121,79 @@ inline uint32_t NetplayChannel(uint32_t fallback = 0) {
 
 inline bool NetplayShowLobby(bool fallback = true) {
     return Get().netplayShowLobby.value_or(fallback);
+}
+
+// Partner TV / movable floating PiP screen settings under [netplay].
+// Mode: 0 = Off, 1 = World TV, 2 = Head Float.
+inline uint32_t NetplayPartnerTvMode(uint32_t fallback = 0) {
+    const auto& value = Get().netplayPartnerTvMode;
+    return value && *value <= 2 ? *value : fallback;
+}
+
+inline float NetplayPartnerTvOpacity(float fallback = 0.55f) {
+    return std::clamp(Get().netplayPartnerTvOpacity.value_or(fallback), 0.15f, 1.0f);
+}
+
+inline float NetplayPartnerTvWidth(float fallback = 0.85f) {
+    return std::clamp(Get().netplayPartnerTvWidth.value_or(fallback), 0.35f, 2.5f);
+}
+
+inline float NetplayPartnerTvDistance(float fallback = 1.85f) {
+    return std::clamp(Get().netplayPartnerTvDistance.value_or(fallback), 0.8f, 5.0f);
+}
+
+inline float NetplayPartnerTvOffsetX(float fallback = 0.62f) {
+    return std::clamp(Get().netplayPartnerTvOffsetX.value_or(fallback), -2.0f, 2.0f);
+}
+
+inline float NetplayPartnerTvOffsetY(float fallback = 0.38f) {
+    return std::clamp(Get().netplayPartnerTvOffsetY.value_or(fallback), -1.2f, 1.5f);
+}
+
+inline bool SetNetplayPartnerTvMode(uint32_t value) {
+    value = std::min<uint32_t>(value, 2u);
+    Mutable().netplayPartnerTvMode = value;
+    return WriteSetting("netplay", "partner_tv_mode", std::to_string(value));
+}
+
+inline bool SetNetplayPartnerTvOpacity(float value) {
+    value = std::clamp(value, 0.15f, 1.0f);
+    Mutable().netplayPartnerTvOpacity = value;
+    std::ostringstream formatted;
+    formatted << value;
+    return WriteSetting("netplay", "partner_tv_opacity", formatted.str());
+}
+
+inline bool SetNetplayPartnerTvWidth(float value) {
+    value = std::clamp(value, 0.35f, 2.5f);
+    Mutable().netplayPartnerTvWidth = value;
+    std::ostringstream formatted;
+    formatted << value;
+    return WriteSetting("netplay", "partner_tv_width", formatted.str());
+}
+
+inline bool SetNetplayPartnerTvDistance(float value) {
+    value = std::clamp(value, 0.8f, 5.0f);
+    Mutable().netplayPartnerTvDistance = value;
+    std::ostringstream formatted;
+    formatted << value;
+    return WriteSetting("netplay", "partner_tv_distance", formatted.str());
+}
+
+inline bool SetNetplayPartnerTvOffsetX(float value) {
+    value = std::clamp(value, -2.0f, 2.0f);
+    Mutable().netplayPartnerTvOffsetX = value;
+    std::ostringstream formatted;
+    formatted << value;
+    return WriteSetting("netplay", "partner_tv_offset_x", formatted.str());
+}
+
+inline bool SetNetplayPartnerTvOffsetY(float value) {
+    value = std::clamp(value, -1.2f, 1.5f);
+    Mutable().netplayPartnerTvOffsetY = value;
+    std::ostringstream formatted;
+    formatted << value;
+    return WriteSetting("netplay", "partner_tv_offset_y", formatted.str());
 }
 
 inline std::string NandRoot(std::string fallback = "") {

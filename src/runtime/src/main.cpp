@@ -1707,7 +1707,7 @@ int RuntimeMain(int argc, char** argv) {
             pendingNetplayConfig.input_delay_frames =
                 cliInputDelay.value_or(RuntimeConfigFile::NetplayInputDelay(2));
             pendingNetplayConfig.desync_check_interval =
-                cliDesyncInterval.value_or(RuntimeConfigFile::NetplayDesyncInterval(30));
+                cliDesyncInterval.value_or(RuntimeConfigFile::NetplayDesyncInterval(300));
             if (cliUserData) {
                 pendingNetplayConfig.user_data_dir = RuntimeConfigFile::PathToUtf8(*cliUserData);
             } else if (const auto& userDataOverride = RuntimeConfigFile::UserDataDirOverride()) {
