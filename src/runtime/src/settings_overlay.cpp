@@ -3553,6 +3553,9 @@ void EnsureEmblemTextureLoaded() {
 }
 
 // Fit font size cleanly inside maxWidth so NO label can ever clip or overflow a box.
+// The minSize floor used to override maxWidth and clip glyphs mid-letter; the floor now
+// only guards against absurd widths, and callers pair this with FitTextEllipsis for the
+// hard guarantee.
 float FitFontSize(ImFont* font, const char* text, float maxWidth, float idealSize, float minSize) {
     if (text == nullptr || *text == '\0' || maxWidth <= 4.0f) {
         return idealSize;
@@ -3562,7 +3565,61 @@ float FitFontSize(ImFont* font, const char* text, float maxWidth, float idealSiz
         return idealSize;
     }
     const float scaled = idealSize * (maxWidth / std::max(1.0f, sz.x));
-    return std::max(minSize, scaled);
+    return std::clamp(scaled, std::min(6.0f, minSize * 0.55f), idealSize);
+}
+
+// Hard guarantee: truncate text with a trailing ellipsis so it fits maxWidth at fontSize.
+// Never amputates mid-glyph (backs off to a UTF-8 lead byte). Returns text unchanged when it fits.
+std::string FitTextEllipsis(ImFont* font, const char* text, float fontSize, float maxWidth) {
+    if (text == nullptr || *text == '\0' || maxWidth <= 8.0f) {
+        return text ? text : "";
+    }
+    const ImVec2 sz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+    if (sz.x <= maxWidth) {
+        return text;
+    }
+    const char* kEllipsis = "\xE2\x80\xA6"; // U+2026 HORIZONTAL ELLIPSIS in UTF-8
+    const float ellW = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, kEllipsis).x;
+    if (ellW >= maxWidth) {
+        return "";
+    }
+    size_t len = std::strlen(text);
+    while (len > 0) {
+        // Back off to a UTF-8 lead byte so we never split a multi-byte glyph.
+        while (len > 0 && (static_cast<unsigned char>(text[len - 1]) & 0xC0) == 0x80) {
+            --len;
+        }
+        if (len > 0) {
+            --len;
+        }
+        std::string cand = std::string(text, len) + kEllipsis;
+        if (font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, cand.c_str()).x <= maxWidth) {
+            return cand;
+        }
+    }
+    return kEllipsis;
+}
+
+// Vertical 2-stop gradient for a sub-band rect. AddRectFilled only emits perimeter vertices,
+// so a full-height rect has NO interior vertices at intermediate stops: gradients must be
+// drawn as stacked bands so each stop lands on real vertices.
+void AddVerticalGradientBand(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding,
+                             ImU32 colTop, ImU32 colBot, ImDrawFlags flags) {
+    if (p1.x <= p0.x || p1.y <= p0.y) {
+        return;
+    }
+    const int vtxStart = dl->VtxBuffer.Size;
+    dl->AddRectFilled(p0, p1, IM_COL32_WHITE, rounding, flags);
+    const int vtxEnd = dl->VtxBuffer.Size;
+    const float h = std::max(1.0f, p1.y - p0.y);
+    const ImVec4 c0 = ImGui::ColorConvertU32ToFloat4(colTop);
+    const ImVec4 c1 = ImGui::ColorConvertU32ToFloat4(colBot);
+    for (int i = vtxStart; i < vtxEnd; ++i) {
+        const float t = std::clamp((dl->VtxBuffer[i].pos.y - p0.y) / h, 0.0f, 1.0f);
+        const ImVec4 c(c0.x + (c1.x - c0.x) * t, c0.y + (c1.y - c0.y) * t,
+                       c0.z + (c1.z - c0.z) * t, c0.w + (c1.w - c0.w) * t);
+        dl->VtxBuffer[i].col = ImGui::ColorConvertFloat4ToU32(c);
+    }
 }
 
 // 4-stop glossy liquid-glass fill (authentic 2009 Wii Sports Resort Frutiger-Aero curvature:
@@ -3573,30 +3630,16 @@ void AddAeroLiquidGlassRect(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding
     if (p1.x <= p0.x || p1.y <= p0.y) {
         return;
     }
-    const int vtxStart = dl->VtxBuffer.Size;
-    dl->AddRectFilled(p0, p1, IM_COL32_WHITE, rounding, flags);
-    const int vtxEnd = dl->VtxBuffer.Size;
-    const float h = std::max(1.0f, p1.y - p0.y);
-    const ImVec4 c0 = ImGui::ColorConvertU32ToFloat4(colTop);
-    const ImVec4 c1 = ImGui::ColorConvertU32ToFloat4(colMid);
-    const ImVec4 c2 = ImGui::ColorConvertU32ToFloat4(colDeep);
-    const ImVec4 c3 = ImGui::ColorConvertU32ToFloat4(colBounce);
-    const auto lerp4 = [](const ImVec4& a, const ImVec4& b, float u) -> ImVec4 {
-        return ImVec4(a.x + (b.x - a.x) * u, a.y + (b.y - a.y) * u,
-                      a.z + (b.z - a.z) * u, a.w + (b.w - a.w) * u);
-    };
-    for (int i = vtxStart; i < vtxEnd; ++i) {
-        const float t = std::clamp((dl->VtxBuffer[i].pos.y - p0.y) / h, 0.0f, 1.0f);
-        ImVec4 c;
-        if (t < 0.44f) {
-            c = lerp4(c0, c1, t / 0.44f);
-        } else if (t < 0.78f) {
-            c = lerp4(c1, c2, (t - 0.44f) / 0.34f);
-        } else {
-            c = lerp4(c2, c3, (t - 0.78f) / 0.22f);
-        }
-        dl->VtxBuffer[i].col = ImGui::ColorConvertFloat4ToU32(c);
-    }
+    // Base + 3 stacked bands so all 4 stops land on real vertices (see AddVerticalGradientBand).
+    dl->AddRectFilled(p0, p1, colDeep, rounding, flags);
+    const float hgt = p1.y - p0.y;
+    const float yA = p0.y + hgt * 0.44f;
+    const float yB = p0.y + hgt * 0.78f;
+    const ImDrawFlags topFlags = static_cast<ImDrawFlags>(flags & ImDrawFlags_RoundCornersTop);
+    const ImDrawFlags botFlags = static_cast<ImDrawFlags>(flags & ImDrawFlags_RoundCornersBottom);
+    AddVerticalGradientBand(dl, p0, ImVec2(p1.x, yA + 1.0f), rounding, colTop, colMid, topFlags);
+    AddVerticalGradientBand(dl, ImVec2(p0.x, yA), ImVec2(p1.x, yB + 1.0f), 0.0f, colMid, colDeep, 0);
+    AddVerticalGradientBand(dl, ImVec2(p0.x, yB), p1, rounding, colDeep, colBounce, botFlags);
 }
 
 void AddRoundedRectGradientV(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding,
@@ -3605,27 +3648,13 @@ void AddRoundedRectGradientV(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float roundin
     if (p1.x <= p0.x || p1.y <= p0.y) {
         return;
     }
-    const int vtxStart = dl->VtxBuffer.Size;
-    dl->AddRectFilled(p0, p1, IM_COL32_WHITE, rounding, flags);
-    const int vtxEnd = dl->VtxBuffer.Size;
-    const float h = std::max(1.0f, p1.y - p0.y);
-    const ImVec4 c0 = ImGui::ColorConvertU32ToFloat4(colTop);
-    const ImVec4 c1 = ImGui::ColorConvertU32ToFloat4(colMid);
-    const ImVec4 c2 = ImGui::ColorConvertU32ToFloat4(colBot);
-    for (int i = vtxStart; i < vtxEnd; ++i) {
-        const float t = std::clamp((dl->VtxBuffer[i].pos.y - p0.y) / h, 0.0f, 1.0f);
-        ImVec4 c;
-        if (t < 0.5f) {
-            const float u = t * 2.0f;
-            c = ImVec4(c0.x + (c1.x - c0.x) * u, c0.y + (c1.y - c0.y) * u,
-                       c0.z + (c1.z - c0.z) * u, c0.w + (c1.w - c0.w) * u);
-        } else {
-            const float u = (t - 0.5f) * 2.0f;
-            c = ImVec4(c1.x + (c2.x - c1.x) * u, c1.y + (c2.y - c1.y) * u,
-                       c1.z + (c2.z - c1.z) * u, c1.w + (c2.w - c1.w) * u);
-        }
-        dl->VtxBuffer[i].col = ImGui::ColorConvertFloat4ToU32(c);
-    }
+    // Base + 2 stacked bands so the middle stop lands on real vertices.
+    dl->AddRectFilled(p0, p1, colMid, rounding, flags);
+    const float yM = p0.y + (p1.y - p0.y) * 0.5f;
+    const ImDrawFlags topFlags = static_cast<ImDrawFlags>(flags & ImDrawFlags_RoundCornersTop);
+    const ImDrawFlags botFlags = static_cast<ImDrawFlags>(flags & ImDrawFlags_RoundCornersBottom);
+    AddVerticalGradientBand(dl, p0, ImVec2(p1.x, yM + 1.0f), rounding, colTop, colMid, topFlags);
+    AddVerticalGradientBand(dl, ImVec2(p0.x, yM), p1, rounding, colMid, colBot, botFlags);
 }
 
 void AddSoftDropShadow(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, float s) {
@@ -3644,7 +3673,7 @@ void AddAeroSpecularOverlay(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding
     const float insetX = std::max(3.0f, 4.0f * s);
     const float insetY = std::max(2.0f, 3.0f * s);
     const ImVec2 sheen0(p0.x + insetX, p0.y + insetY);
-    const ImVec2 sheen1(p1.x - insetX, p0.y + h * 0.48f);
+    const ImVec2 sheen1(p1.x - insetX, p0.y + h * 0.34f);
     if (sheen1.x > sheen0.x + 4.0f && sheen1.y > sheen0.y + 4.0f) {
         const float sheenR = std::min(rounding - insetY, (sheen1.y - sheen0.y) * 0.92f);
         AddRoundedRectGradientV(dl, sheen0, sheen1, std::max(4.0f, sheenR),
@@ -3931,7 +3960,7 @@ bool DrawWuhuGlossPill(ImDrawList* dl, ImFont* font, const char* id, ImVec2 pos,
         medallionFg = IM_COL32(134, 152, 166, 210);
     }
 
-    AddSoftDropShadow(dl, p0, p1, rounding, s);
+    // No per-pill drop shadow: WSR glass has one candy rim only (shadows stay on big cards).
 
     // Warm orange-gold Wuhu selection/hover aura (double outer bloom)
     if ((hovered || selected) && !disabled) {
@@ -3945,15 +3974,13 @@ bool DrawWuhuGlossPill(ImDrawList* dl, ImFont* font, const char* id, ImVec2 pos,
 
     // 4-zone liquid-glass convex fill + specular dome + bottom caustic bounce
     AddAeroLiquidGlassRect(dl, p0, p1, rounding, topCol, midCol, deepCol, bounceCol);
-    const int glossAlpha = (style == PillStyle::AquaWhite) ? 215 : 178;
-    const int bounceAlpha = (style == PillStyle::AquaWhite) ? 130 : 105;
+    const int glossAlpha = (style == PillStyle::AquaWhite) ? 165 : 135;
+    const int bounceAlpha = (style == PillStyle::AquaWhite) ? 80 : 70;
     AddAeroSpecularOverlay(dl, p0, p1, rounding, glossAlpha, bounceAlpha, s);
 
-    // Thick bright white outer candy shell + subtle inner aqua refraction bevel
-    dl->AddRect(p0, p1, rimCol, rounding, 0, std::max(2.2f, 3.2f * s));
-    dl->AddRect(ImVec2(p0.x + 2.4f * s, p0.y + 2.4f * s),
-                ImVec2(p1.x - 2.4f * s, p1.y - 2.4f * s),
-                bevelCol, std::max(2.0f, rounding - 2.4f * s), 0, std::max(1.0f, 1.3f * s));
+    // Single bright white candy rim (WSR liquid glass: one rim + top specular, no double hairlines)
+    dl->AddRect(p0, p1, rimCol, rounding, 0, std::max(2.0f, 2.2f * s));
+    (void)bevelCol;
 
     // Left circular embossed glass medallion icon (optional)
     const bool hasText = (title != nullptr && *title != '\0');
@@ -3980,25 +4007,31 @@ bool DrawWuhuGlossPill(ImDrawList* dl, ImFont* font, const char* id, ImVec2 pos,
         const float idealSub = std::clamp(h * 0.21f, 10.5f, 19.0f * s);
         const float titleSize = FitFontSize(font, title, availW, idealTitle, 10.0f);
         const float subSize = hasSub ? FitFontSize(font, subtitle, availW, idealSub, 9.5f) : 0.0f;
-        const ImVec2 titleSz = font->CalcTextSizeA(titleSize, FLT_MAX, 0.0f, title);
-        const ImVec2 subSz = hasSub ? font->CalcTextSizeA(subSize, FLT_MAX, 0.0f, subtitle) : ImVec2(0.0f, 0.0f);
+        // Ellipsis-truncate as the hard guarantee so glyphs are never amputated mid-letter.
+        const std::string titleFit = FitTextEllipsis(font, title, titleSize, availW);
+        const std::string subFit = hasSub ? FitTextEllipsis(font, subtitle, subSize, availW) : std::string();
+        const ImVec2 titleSz = font->CalcTextSizeA(titleSize, FLT_MAX, 0.0f, titleFit.c_str());
+        const ImVec2 subSz = hasSub ? font->CalcTextSizeA(subSize, FLT_MAX, 0.0f, subFit.c_str())
+                                    : ImVec2(0.0f, 0.0f);
 
         dl->PushClipRect(ImVec2(p0.x + 4.0f, p0.y + 2.0f), ImVec2(p1.x - 4.0f, p1.y - 2.0f), true);
         if (hasSub) {
             const float gap = std::max(2.0f, 3.0f * s);
             const float totalH = titleSz.y + gap + subSz.y;
             const float startY = p0.y + (h - totalH) * 0.5f;
-            const float tx = (icon == MedallionIcon::None)
-                                 ? (textLeft + std::max(0.0f, (availW - titleSz.x) * 0.5f))
-                                 : textLeft;
-            const float sx = (icon == MedallionIcon::None)
-                                 ? (textLeft + std::max(0.0f, (availW - subSz.x) * 0.5f))
-                                 : textLeft;
-            if (style != PillStyle::AquaWhite && style != PillStyle::Muted && !disabled) {
-                dl->AddText(font, titleSize, ImVec2(tx, startY + 1.5f * s), IM_COL32(8, 52, 96, 130), title);
+            // Center title+subtitle as ONE block on a shared axis (not each line independently).
+            float tx = textLeft, sx = textLeft;
+            if (icon == MedallionIcon::None) {
+                const float blockW = std::max(titleSz.x, subSz.x);
+                const float blockX = textLeft + std::max(0.0f, (availW - blockW) * 0.5f);
+                tx = blockX + (blockW - titleSz.x) * 0.5f;
+                sx = blockX + (blockW - subSz.x) * 0.5f;
             }
-            dl->AddText(font, titleSize, ImVec2(tx, startY), titleCol, title);
-            dl->AddText(font, subSize, ImVec2(sx, startY + titleSz.y + gap), subCol, subtitle);
+            if (style != PillStyle::AquaWhite && style != PillStyle::Muted && !disabled) {
+                dl->AddText(font, titleSize, ImVec2(tx, startY + 1.5f * s), IM_COL32(8, 52, 96, 130), titleFit.c_str());
+            }
+            dl->AddText(font, titleSize, ImVec2(tx, startY), titleCol, titleFit.c_str());
+            dl->AddText(font, subSize, ImVec2(sx, startY + titleSz.y + gap), subCol, subFit.c_str());
         } else {
             // Center cleanly inside the available text region (even with a left medallion!)
             const float tx = (icon == MedallionIcon::None)
@@ -4006,9 +4039,9 @@ bool DrawWuhuGlossPill(ImDrawList* dl, ImFont* font, const char* id, ImVec2 pos,
                                  : (textLeft + std::max(0.0f, (availW - titleSz.x) * 0.5f));
             const float ty = p0.y + (h - titleSz.y) * 0.5f;
             if (style != PillStyle::AquaWhite && style != PillStyle::Muted && !disabled) {
-                dl->AddText(font, titleSize, ImVec2(tx, ty + 1.5f * s), IM_COL32(8, 52, 96, 130), title);
+                dl->AddText(font, titleSize, ImVec2(tx, ty + 1.5f * s), IM_COL32(8, 52, 96, 130), titleFit.c_str());
             }
-            dl->AddText(font, titleSize, ImVec2(tx, ty), titleCol, title);
+            dl->AddText(font, titleSize, ImVec2(tx, ty), titleCol, titleFit.c_str());
         }
         dl->PopClipRect();
     }
@@ -4087,15 +4120,17 @@ void DrawLobbyModalSheet(ImDrawList* dl, ImFont* font, LobbyState& st,
                             IM_COL32(236, 250, 255, 250),
                             IM_COL32(214, 242, 255, 250));
     dl->AddRect(m0, m1, kWhite, rounding, 0, std::max(2.5f, 3.5f * s));
-    dl->AddRect(ImVec2(m0.x + 2.5f * s, m0.y + 2.5f * s), ImVec2(m1.x - 2.5f * s, m1.y - 2.5f * s),
-                kAquaRim, rounding - 2.0f * s, 0, 1.5f * s);
 
     const float pad = 18.0f * s;
     const float headerH = 38.0f * s;
-    const float titleFont = std::max(14.5f, 21.0f * s);
-    dl->AddText(font, titleFont, ImVec2(m0.x + pad, m0.y + pad * 0.85f), kResortBlue,
-                "Configuracion, Red y TV 3D del Companero");
     const float closeSz = 30.0f * s;
+    const float titleIdeal = std::max(14.5f, 21.0f * s);
+    const float titleMaxW = (m1.x - pad - closeSz - 10.0f * s) - (m0.x + pad);
+    const float titleFont = FitFontSize(font, "Configuracion, Red y TV 3D del Companero", titleMaxW,
+                                        titleIdeal, 11.0f);
+    const std::string titleFit = FitTextEllipsis(font, "Configuracion, Red y TV 3D del Companero",
+                                                 titleFont, std::max(16.0f, titleMaxW));
+    dl->AddText(font, titleFont, ImVec2(m0.x + pad, m0.y + pad * 0.85f), kResortBlue, titleFit.c_str());
     if (DrawWuhuGlossPill(dl, font, "##ModalCloseX",
                           ImVec2(m1.x - pad - closeSz, m0.y + pad * 0.65f), ImVec2(closeSz, closeSz),
                           "", nullptr, MedallionIcon::Exit, PillStyle::AquaWhite, false, false, false, s)) {
@@ -4235,9 +4270,16 @@ void DrawLobbyModalSheet(ImDrawList* dl, ImFont* font, LobbyState& st,
     const float btnH = std::max(34.0f, 40.0f * s);
     const float gap = 10.0f * s;
     const float availW = modalW - pad * 2.0f;
-    const float wConnect = availW * 0.36f;
-    const float wSave = availW * 0.38f;
-    const float wClose = availW - wConnect - wSave - gap * 2.0f;
+    // Measured widths (same method as header/dial) instead of fixed fractions.
+    const float footFont = std::clamp(40.0f * s * 0.9f * 0.43f, 11.5f, 20.0f * s);
+    float wConnect = std::max(120.0f, font->CalcTextSizeA(footFont, FLT_MAX, 0.0f, "Conectar por IP").x + 86.0f * s);
+    float wSave = std::max(150.0f, font->CalcTextSizeA(footFont, FLT_MAX, 0.0f, "Guardar en Config.toml").x + 36.0f * s);
+    float wClose = std::max(90.0f, font->CalcTextSizeA(footFont, FLT_MAX, 0.0f, "Cerrar").x + 36.0f * s);
+    const float footTotal = wConnect + wSave + wClose + gap * 2.0f;
+    if (footTotal > availW && footTotal > 0.0f) {
+        const float k = availW / footTotal;
+        wConnect *= k; wSave *= k; wClose *= k; // pill-internal fit shrinks text to match
+    }
 
     if (DrawWuhuGlossPill(dl, font, "##ModalConnectIp", ImVec2(m0.x + pad, btnY), ImVec2(wConnect, btnH),
                           "Conectar por IP", nullptr, MedallionIcon::Join, PillStyle::HeroBlue,
@@ -4313,17 +4355,14 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
 
     AddSoftDropShadow(dl, panelPos, panelEnd, panelRounding, s * (isVrPanel ? 1.3f : 1.6f));
     AddAeroLiquidGlassRect(dl, panelPos, panelEnd, panelRounding,
-                           IM_COL32(236, 250, 255, isVrPanel ? 206 : 164),
-                           IM_COL32(214, 243, 255, isVrPanel ? 196 : 148),
-                           IM_COL32(184, 232, 252, isVrPanel ? 198 : 152),
-                           IM_COL32(214, 246, 255, isVrPanel ? 208 : 168));
+                           IM_COL32(236, 250, 255, isVrPanel ? 198 : 132),
+                           IM_COL32(214, 243, 255, isVrPanel ? 188 : 114),
+                           IM_COL32(184, 232, 252, isVrPanel ? 190 : 120),
+                           IM_COL32(214, 246, 255, isVrPanel ? 200 : 136));
     // Luminous top glass highlight band + subtle lower caustic reflection
     AddAeroSpecularOverlay(dl, panelPos, panelEnd, panelRounding, 118, 56, s * 1.15f);
-    // Double white candy shell + crisp aqua glass edge
+    // Single white candy shell (no inner aqua hairline: one rim reads as clean WSR glass)
     dl->AddRect(panelPos, panelEnd, IM_COL32(255, 255, 255, 246), panelRounding, 0, std::max(3.0f, 3.8f * s));
-    dl->AddRect(ImVec2(panelPos.x + 3.0f * s, panelPos.y + 3.0f * s),
-                ImVec2(panelEnd.x - 3.0f * s, panelEnd.y - 3.0f * s),
-                IM_COL32(110, 214, 250, 200), panelRounding - 2.5f * s, 0, std::max(1.2f, 1.5f * s));
 
     const float pad = 20.0f * s;
     const float innerX = panelPos.x + pad;
@@ -4362,12 +4401,10 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         badgeX = innerX + logoSz.x + 14.0f * s;
     }
 
-    const float badgeFontSize = std::max(12.5f, 15.5f * s);
-    const ImVec2 mpBadgeTs = font->CalcTextSizeA(badgeFontSize, FLT_MAX, 0.0f, "MULTIJUGADOR");
-    const float mpBadgeH = mpBadgeTs.y + std::max(3.5f, 4.5f * s) * 2.0f;
-    const float badgeY = headerY + (headerH - mpBadgeH) * 0.5f;
-    const float mpBadgeW = DrawWuhuBadge(dl, font, ImVec2(badgeX, badgeY), "MULTIJUGADOR",
-                                         kHeroTop, kHeroBot, kWhite, badgeFontSize, s);
+    // No MULTIJUGADOR badge: it duplicated the browser title and crowded the header
+    // (WSR headers are logo + at most the right-side actions). mpBadgeW kept for the
+    // device-pill collision guard below.
+    const float mpBadgeW = 0.0f;
 
     // Right side of header: concise, optically balanced pills (NEVER clipped!)
     const float hdrBtnH = std::clamp(headerH * 0.68f, 34.0f, isVrPanel ? 62.0f : 50.0f);
@@ -4399,7 +4436,7 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
             : "PC VR · LAN";
     const float devFont = std::max(12.5f, 15.0f * s);
     const ImVec2 devTextSz = font->CalcTextSizeA(devFont, FLT_MAX, 0.0f, deviceStatus);
-    const float devPillW = devTextSz.x + 42.0f * s;
+    const float devPillW = devTextSz.x + 54.0f * s; // symmetric 27s LED zone + 27s right pad
     const float devPillH = hdrBtnH * 0.86f;
     const float devX = cfgX - 12.0f * s - devPillW;
     if (devX > badgeX + mpBadgeW + 18.0f * s) {
@@ -4417,7 +4454,7 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         dl->AddCircleFilled(led, 4.4f * s, kEmerald);
         dl->AddCircleFilled(ImVec2(led.x - 1.2f * s, led.y - 1.3f * s), 1.5f * s, IM_COL32(255, 255, 255, 225));
         const float txtAreaX = led.x + 10.0f * s;
-        const float txtAreaW = (d1.x - 12.0f * s) - txtAreaX;
+        const float txtAreaW = (d1.x - 27.0f * s) - txtAreaX;
         dl->AddText(font, devFont,
                     ImVec2(txtAreaX + std::max(0.0f, (txtAreaW - devTextSz.x) * 0.5f),
                            d0.y + (devPillH - devTextSz.y) * 0.5f),
@@ -4448,8 +4485,6 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                            IM_COL32(232, 250, 255, isVrPanel ? 208 : 188));
     AddAeroSpecularOverlay(dl, dial0, dial1, dialRounding, 92, 42, s * 0.8f);
     dl->AddRect(dial0, dial1, IM_COL32(255, 255, 255, 242), dialRounding, 0, std::max(2.2f, 2.8f * s));
-    dl->AddRect(ImVec2(dial0.x + 2.0f, dial0.y + 2.0f), ImVec2(dial1.x - 2.0f, dial1.y - 2.0f),
-                IM_COL32(94, 205, 245, 175), dialRounding - 2.0f, 0, 1.2f);
 
     const float dialPad = 12.0f * s;
     const float smallBtnH = std::max(26.0f, 30.0f * s);
@@ -4470,6 +4505,7 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         std::snprintf(customBadgeText, sizeof(customBadgeText), "CH %d · :%u", st.selectedChannel + 1,
                       static_cast<unsigned>(mkw::netplay::ChannelHostPort(static_cast<uint32_t>(st.selectedChannel))));
     }
+    const float dialTitleRightX = dial0.x + dialPad + 2.0f * s + dialHdrSz.x;
     const float smallBtnIdealFont = std::clamp(smallBtnH * 0.43f, 11.5f, 20.0f * s);
     const float customW = std::max(98.0f, font->CalcTextSizeA(smallBtnIdealFont, FLT_MAX, 0.0f, customBadgeText).x + 28.0f * s);
     const float pingW = std::max(78.0f, smallBtnH + font->CalcTextSizeA(smallBtnIdealFont, FLT_MAX, 0.0f, "Ping").x + 24.0f * s);
@@ -4482,7 +4518,9 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                           st.useCustomPorts, st.inHandshake, blockBgInput, s * 0.72f)) {
         st.configModalOpen = true;
     }
-    if (DrawWuhuGlossPill(dl, font, "##DialPingBtn", ImVec2(pingX, smallBtnY),
+    // Collision guard: on narrow windows the right cluster must clear the dial title.
+    if (pingX >= dialTitleRightX + 8.0f * s &&
+        DrawWuhuGlossPill(dl, font, "##DialPingBtn", ImVec2(pingX, smallBtnY),
                           ImVec2(pingW, smallBtnH), "Ping", nullptr, MedallionIcon::Ping,
                           PillStyle::AquaWhite, (nowSec - st.lastProbeClickTime) < 0.6,
                           st.inHandshake, blockBgInput, s * 0.72f)) {
@@ -4500,7 +4538,8 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
             std::snprintf(joinChLabel, sizeof(joinChLabel), "Unirse CH %d", st.selectedChannel + 1);
             const float joinCtaW = std::max(122.0f, smallBtnH + font->CalcTextSizeA(smallBtnIdealFont, FLT_MAX, 0.0f, joinChLabel).x + 28.0f * s);
             const float joinCtaX = pingX - 8.0f * s - joinCtaW;
-            if (DrawWuhuGlossPill(dl, font, "##DialQuickJoin", ImVec2(joinCtaX, smallBtnY),
+            if (joinCtaX >= dialTitleRightX + 16.0f * s &&
+                DrawWuhuGlossPill(dl, font, "##DialQuickJoin", ImVec2(joinCtaX, smallBtnY),
                                   ImVec2(joinCtaW, smallBtnH), joinChLabel, nullptr, MedallionIcon::Join,
                                   PillStyle::HeroBlue, false, false, blockBgInput, s * 0.74f)) {
                 mkw::netplay::DiscoveredRoom target{};
@@ -4545,38 +4584,38 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
             chHovered = ImGui::IsItemHovered();
         }
 
-        // Rich 4-stop glossy liquid-glass colors per state
-        ImU32 topC = IM_COL32(226, 255, 240, 232);
-        ImU32 midC = IM_COL32(142, 240, 194, 232);
-        ImU32 deepC = IM_COL32(66, 208, 144, 240);
-        ImU32 bounceC = IM_COL32(174, 250, 214, 236);
+        // Pale frosted-aqua fills; saturation lives in the dot + text only (WSR: one accent at a time)
+        ImU32 topC = IM_COL32(236, 255, 246, 232);
+        ImU32 midC = IM_COL32(198, 246, 226, 232);
+        ImU32 deepC = IM_COL32(152, 232, 198, 240);
+        ImU32 bounceC = IM_COL32(216, 252, 236, 236);
         ImU32 dotC = kEmerald;
         ImU32 txtC = IM_COL32(12, 68, 44, 255);
         char line2[28];
 
         if (!ch.compatible || ch.state == mkw::netplay::RoomState::BuildMismatch) {
-            topC = IM_COL32(255, 224, 224, 236);
-            midC = IM_COL32(250, 168, 168, 236);
-            deepC = IM_COL32(226, 98, 102, 244);
-            bounceC = IM_COL32(255, 194, 194, 238);
+            topC = IM_COL32(255, 238, 238, 236);
+            midC = IM_COL32(252, 206, 206, 236);
+            deepC = IM_COL32(244, 160, 160, 244);
+            bounceC = IM_COL32(255, 222, 222, 238);
             dotC = kCoral;
             txtC = IM_COL32(112, 20, 24, 255);
             std::snprintf(line2, sizeof(line2), "Build !=");
         } else if (ch.state == mkw::netplay::RoomState::LocalPortBusy) {
-            topC = IM_COL32(255, 224, 224, 236);
-            midC = IM_COL32(250, 168, 168, 236);
-            deepC = IM_COL32(226, 98, 102, 244);
-            bounceC = IM_COL32(255, 194, 194, 238);
+            topC = IM_COL32(255, 238, 238, 236);
+            midC = IM_COL32(252, 206, 206, 236);
+            deepC = IM_COL32(244, 160, 160, 244);
+            bounceC = IM_COL32(255, 222, 222, 238);
             dotC = kCoral;
             txtC = IM_COL32(112, 20, 24, 255);
             std::snprintf(line2, sizeof(line2), "Ocupado");
         } else if (ch.state == mkw::netplay::RoomState::Waiting) {
-            topC = IM_COL32(168, 236, 255, 240);
-            midC = IM_COL32(72, 196, 252, 242);
-            deepC = IM_COL32(12, 138, 226, 248);
-            bounceC = IM_COL32(124, 224, 255, 244);
+            topC = IM_COL32(216, 243, 255, 240);
+            midC = IM_COL32(152, 217, 253, 242);
+            deepC = IM_COL32(86, 179, 240, 248);
+            bounceC = IM_COL32(198, 237, 255, 244);
             dotC = kResortBlue;
-            txtC = kWhite;
+            txtC = IM_COL32(10, 64, 110, 255);
             const unsigned maxP = ch.max_players > 0 ? ch.max_players : 2u;
             if (ch.ping_ms > 0) {
                 std::snprintf(line2, sizeof(line2), "%u/%u · %ums", ch.current_players, maxP, ch.ping_ms);
@@ -4584,10 +4623,10 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                 std::snprintf(line2, sizeof(line2), "%u/%u Esp.", ch.current_players, maxP);
             }
         } else if (ch.state == mkw::netplay::RoomState::InMatch) {
-            topC = IM_COL32(255, 242, 206, 236);
-            midC = IM_COL32(255, 210, 118, 238);
-            deepC = IM_COL32(236, 158, 42, 244);
-            bounceC = IM_COL32(255, 230, 168, 240);
+            topC = IM_COL32(255, 247, 224, 236);
+            midC = IM_COL32(253, 229, 166, 238);
+            deepC = IM_COL32(248, 197, 112, 244);
+            bounceC = IM_COL32(255, 239, 198, 240);
             dotC = kAmber;
             txtC = IM_COL32(96, 54, 8, 255);
             std::snprintf(line2, sizeof(line2), "En Juego");
@@ -4600,7 +4639,6 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         const ImVec2 p1(c1.x, c1.y + lift);
         const float chRound = std::min(15.0f * s, stripH * 0.34f);
 
-        AddSoftDropShadow(dl, p0, p1, chRound, s * 0.65f);
         if (isSelected || chHovered) {
             dl->AddRect(ImVec2(p0.x - 4.0f * s, p0.y - 4.0f * s),
                         ImVec2(p1.x + 4.0f * s, p1.y + 4.0f * s),
@@ -4611,7 +4649,7 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                         kSelectedOrange, chRound + 2.0f * s, 0, isSelected ? 2.6f * s : 1.8f * s);
         }
         AddAeroLiquidGlassRect(dl, p0, p1, chRound, topC, midC, deepC, bounceC);
-        AddAeroSpecularOverlay(dl, p0, p1, chRound, 195, 110, s * 0.72f);
+        AddAeroSpecularOverlay(dl, p0, p1, chRound, 150, 70, s * 0.72f);
         dl->AddRect(p0, p1, kWhite, chRound, 0, std::max(2.0f, 2.5f * s));
 
         char chTitle[12];
@@ -4724,9 +4762,14 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                                 IM_COL32(255, 224, 224, 245), IM_COL32(255, 198, 198, 245),
                                 IM_COL32(248, 170, 170, 245));
         dl->AddRect(e0, e1, kCoral, errH * 0.5f, 0, 1.8f);
-        const float errFont = std::max(12.0f, 14.5f * s);
-        dl->AddText(font, errFont, ImVec2(e0.x + 14.0f * s, e0.y + (errH - errFont) * 0.5f),
-                    IM_COL32(132, 22, 22, 255), st.errorBanner.c_str());
+        const float errIdeal = std::max(12.0f, 14.5f * s);
+        const float errMaxW = (e1.x - errH - 2.0f) - 14.0f * s - (e0.x + 14.0f * s);
+        const float errFont = FitFontSize(font, st.errorBanner.c_str(), errMaxW, errIdeal, 10.5f);
+        const std::string errFit = FitTextEllipsis(font, st.errorBanner.c_str(), errFont,
+                                                   std::max(16.0f, errMaxW));
+        const ImVec2 errSz = font->CalcTextSizeA(errFont, FLT_MAX, 0.0f, errFit.c_str());
+        dl->AddText(font, errFont, ImVec2(e0.x + 14.0f * s, e0.y + (errH - errSz.y) * 0.5f),
+                    IM_COL32(132, 22, 22, 255), errFit.c_str());
         if (DrawWuhuGlossPill(dl, font, "##DismissErr", ImVec2(e1.x - errH - 2.0f, e0.y + 3.0f),
                               ImVec2(errH - 6.0f, errH - 6.0f), "", nullptr, MedallionIcon::Exit,
                               PillStyle::Coral, false, false, blockBgInput, s * 0.65f)) {
@@ -4749,8 +4792,6 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
         AddSoftDropShadow(dl, c0, c1, cardRound, s * 1.2f);
         AddRoundedRectGradientV(dl, c0, c1, cardRound, kWhite, kCardInnerTint, kPillMid);
         dl->AddRect(c0, c1, kWhite, cardRound, 0, 3.0f * s);
-        dl->AddRect(ImVec2(c0.x + 2.5f * s, c0.y + 2.5f * s), ImVec2(c1.x - 2.5f * s, c1.y - 2.5f * s),
-                    kAquaRim, cardRound - 2.0f * s, 0, 1.5f);
 
         // Spinning aqua ring
         const ImVec2 spinC(c0.x + cardW * 0.5f, c0.y + cardH * 0.22f);
@@ -4771,14 +4812,21 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
             statusSub = fileBuf;
         }
 
-        const float tFont = std::clamp(cardH * 0.085f, 15.0f, 26.0f);
-        const float sFont = std::clamp(cardH * 0.058f, 12.0f, 17.5f);
-        const ImVec2 tSz = font->CalcTextSizeA(tFont, FLT_MAX, 0.0f, statusTitle.c_str());
-        const ImVec2 sSz = font->CalcTextSizeA(sFont, FLT_MAX, 0.0f, statusSub.c_str());
-        dl->AddText(font, tFont, ImVec2(c0.x + (cardW - tSz.x) * 0.5f, c0.y + cardH * 0.39f),
-                    kResortBlue, statusTitle.c_str());
-        dl->AddText(font, sFont, ImVec2(c0.x + std::max(12.0f, (cardW - sSz.x) * 0.5f), c0.y + cardH * 0.51f),
-                    kTextSlate, statusSub.c_str());
+        const float tIdeal = std::clamp(cardH * 0.085f, 15.0f, 26.0f);
+        const float sIdeal = std::clamp(cardH * 0.058f, 12.0f, 17.5f);
+        const float hsMaxW = cardW - 48.0f * s;
+        const float tFont = FitFontSize(font, statusTitle.c_str(), hsMaxW, tIdeal, 12.0f);
+        const float sFont = FitFontSize(font, statusSub.c_str(), hsMaxW, sIdeal, 10.5f);
+        const std::string tFit = FitTextEllipsis(font, statusTitle.c_str(), tFont, hsMaxW);
+        const std::string sFit = FitTextEllipsis(font, statusSub.c_str(), sFont, hsMaxW);
+        const ImVec2 tSz = font->CalcTextSizeA(tFont, FLT_MAX, 0.0f, tFit.c_str());
+        const ImVec2 sSz = font->CalcTextSizeA(sFont, FLT_MAX, 0.0f, sFit.c_str());
+        const float hsGap = std::max(4.0f, 6.0f * s);
+        const float hsStartY = c0.y + cardH * 0.45f - (tSz.y + hsGap + sSz.y) * 0.5f;
+        dl->AddText(font, tFont, ImVec2(c0.x + std::max(24.0f * s, (cardW - tSz.x) * 0.5f), hsStartY),
+                    kResortBlue, tFit.c_str());
+        dl->AddText(font, sFont, ImVec2(c0.x + std::max(24.0f * s, (cardW - sSz.x) * 0.5f), hsStartY + tSz.y + hsGap),
+                    kTextSlate, sFit.c_str());
 
         // Glossy aqua progress bar
         const float barW = cardW * 0.78f;
@@ -4818,9 +4866,9 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
     } else {
         // Left Action Column (~35% width, generous airy spacing)
         const float leftW = innerW * 0.35f;
-        const float colGap = 20.0f * s;
-        const float pillGap = 15.0f * s;
-        const float pillH = std::clamp((midH - pillGap * 2.0f) / 3.0f, 54.0f, isVrPanel ? 168.0f : 116.0f);
+        const float colGap = 24.0f * s;
+        const float pillGap = 24.0f * s;
+        const float pillH = std::clamp((midH - pillGap * 2.0f) / 3.0f, 54.0f, isVrPanel ? 150.0f : 104.0f);
         const float totalPillsH = pillH * 3.0f + pillGap * 2.0f;
         const float leftStartY = midTopY + std::max(0.0f, (midH - totalPillsH) * 0.5f);
 
@@ -4874,8 +4922,6 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                                IM_COL32(236, 251, 255, isVrPanel ? 208 : 188));
         AddAeroSpecularOverlay(dl, br0, br1, brRound, 96, 40, s * 0.85f);
         dl->AddRect(br0, br1, IM_COL32(255, 255, 255, 244), brRound, 0, std::max(2.4f, 3.0f * s));
-        dl->AddRect(ImVec2(br0.x + 2.2f, br0.y + 2.2f), ImVec2(br1.x - 2.2f, br1.y - 2.2f),
-                    IM_COL32(94, 205, 245, 175), brRound - 2.2f, 0, 1.2f);
 
         // Browser header strip (airy, centered vertically)
         const float brHdrH = std::max(40.0f, 50.0f * s);
@@ -4970,11 +5016,8 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                 const ImVec2 r1(r0.x + rowW, r0.y + rowH);
                 const float rRound = 14.0f * s;
 
-                AddSoftDropShadow(listDl, r0, r1, rRound, s * 0.75f);
                 AddRoundedRectGradientV(listDl, r0, r1, rRound, kWhite, IM_COL32(246, 252, 255, 255), kPillMid);
                 listDl->AddRect(r0, r1, kWhite, rRound, 0, 2.2f * s);
-                listDl->AddRect(ImVec2(r0.x + 1.5f, r0.y + 1.5f), ImVec2(r1.x - 1.5f, r1.y - 1.5f),
-                                IM_COL32(94, 205, 245, 195), rRound - 1.5f, 0, 1.2f);
 
                 // Join button on the right
                 const bool isFull = r.max_players > 0 && r.current_players >= r.max_players;
@@ -5004,29 +5047,48 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                 listDl->PushClipRect(ImVec2(r0.x + 8.0f * s, r0.y + 4.0f),
                                      ImVec2(textAreaRight, r1.y - 4.0f), true);
 
-                // Top row: Room Name + Channel badge + Platform pill
+                // Top row: Room Name + Channel badge + Platform pill.
+                // Badge widths are PRE-MEASURED and reserved: the name fits (then ellipsis-
+                // truncates) inside what remains, so badges can never be pushed into the clip.
                 const float nameFont = std::clamp(rowH * 0.28f, 13.0f, isVrPanel ? 28.0f : 21.0f);
                 const float metaFont = std::clamp(rowH * 0.20f, 11.0f, isVrPanel ? 20.0f : 15.0f);
                 const char* displayName = r.name.empty() ? "Sala Wuhu" : r.name.c_str();
-                const ImVec2 nameSz = font->CalcTextSizeA(nameFont, FLT_MAX, 0.0f, displayName);
-                const float topRowY = r0.y + rowH * 0.16f;
-                listDl->AddText(font, nameFont, ImVec2(r0.x + 12.0f * s, topRowY), kTextNavy, displayName);
-
-                float badgeCursorX = r0.x + 12.0f * s + nameSz.x + 8.0f * s;
+                const float nameX = r0.x + 12.0f * s;
+                const float badgeFont = metaFont * 0.9f;
+                const float badgePadX = std::max(9.0f, 11.0f * s * 0.8f);
+                const float badgePadY = std::max(3.5f, 4.5f * s * 0.8f);
                 char chBadge[24];
                 if (r.channel_index < mkw::netplay::kChannelCount) {
                     std::snprintf(chBadge, sizeof(chBadge), "CH %u", static_cast<unsigned>(r.channel_index + 1u));
                 } else {
                     std::snprintf(chBadge, sizeof(chBadge), "Custom :%u", static_cast<unsigned>(r.host_port));
                 }
-                badgeCursorX += DrawWuhuBadge(listDl, font, ImVec2(badgeCursorX, topRowY - 1.0f), chBadge,
-                                              kHeroTop, kHeroBot, kWhite, metaFont * 0.9f, s * 0.8f) +
-                                6.0f * s;
-                DrawWuhuBadge(listDl, font, ImVec2(badgeCursorX, topRowY - 1.0f), PlatformLabel(r.platform),
-                              kPillTop, kPillBot, kTextNavy, metaFont * 0.9f, s * 0.8f);
+                const char* platLabel = PlatformLabel(r.platform);
+                const float chBadgeW = font->CalcTextSizeA(badgeFont, FLT_MAX, 0.0f, chBadge).x + badgePadX * 2.0f;
+                const float platBadgeW = font->CalcTextSizeA(badgeFont, FLT_MAX, 0.0f, platLabel).x + badgePadX * 2.0f;
+                const float badgeH = font->CalcTextSizeA(badgeFont, FLT_MAX, 0.0f, chBadge).y + badgePadY * 2.0f;
+                const float nameBudget = textAreaRight - nameX - 8.0f * s - chBadgeW - 6.0f * s - platBadgeW;
+                const float nameFontFit = FitFontSize(font, displayName, nameBudget, nameFont, 11.0f);
+                const std::string nameFit = FitTextEllipsis(font, displayName, nameFontFit,
+                                                            std::max(20.0f, nameBudget));
+                const ImVec2 nameSz = font->CalcTextSizeA(nameFontFit, FLT_MAX, 0.0f, nameFit.c_str());
+                // Measured vertical stack (name line + badges), centered in the row.
+                const float topGap = std::max(4.0f, 6.0f * s);
+                const float topStackH = nameSz.y + topGap + badgeH;
+                const float topRowY = r0.y + std::max(4.0f, (rowH - topStackH) * 0.5f);
+                listDl->AddText(font, nameFontFit, ImVec2(nameX, topRowY), kTextNavy, nameFit.c_str());
 
-                // Bottom row: Status badge + Players + Ping + Host IP
-                const float botRowY = r0.y + rowH * 0.56f;
+                const float badgeY = topRowY + (nameSz.y - badgeH) * 0.5f;
+                float badgeCursorX = nameX + nameSz.x + 8.0f * s;
+                badgeCursorX += DrawWuhuBadge(listDl, font, ImVec2(badgeCursorX, badgeY), chBadge,
+                                              kHeroTop, kHeroBot, kWhite, badgeFont, s * 0.8f) +
+                                6.0f * s;
+                DrawWuhuBadge(listDl, font, ImVec2(badgeCursorX, badgeY), platLabel,
+                              kPillTop, kPillBot, kTextNavy, badgeFont, s * 0.8f);
+
+                // Bottom row: Status badge + Players + Ping + Host IP (measured centering)
+                const float stBadgeFont = metaFont * 0.88f;
+                const float botRowY = r0.y + topRowY - r0.y + topStackH + std::max(3.0f, 5.0f * s);
                 const char* statusText = "Esperando";
                 ImU32 stTop = IM_COL32(72, 224, 148, 255);
                 ImU32 stBot = kEmerald;
@@ -5043,8 +5105,10 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                     stTop = IM_COL32(252, 114, 114, 255);
                     stBot = kCoral;
                 }
+                const float stBadgeH = font->CalcTextSizeA(stBadgeFont, FLT_MAX, 0.0f, statusText).y +
+                                       std::max(3.5f, 4.5f * s * 0.78f) * 2.0f;
                 const float stW = DrawWuhuBadge(listDl, font, ImVec2(r0.x + 12.0f * s, botRowY), statusText,
-                                                stTop, stBot, kWhite, metaFont * 0.88f, s * 0.78f);
+                                                stTop, stBot, kWhite, stBadgeFont, s * 0.78f);
 
                 char metaBuf[96];
                 if (r.ping_ms > 0) {
@@ -5058,9 +5122,14 @@ void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
                                   static_cast<unsigned>(r.max_players > 0 ? r.max_players : 2u),
                                   r.ip.c_str());
                 }
-                listDl->AddText(font, metaFont,
-                                ImVec2(r0.x + 12.0f * s + stW + 10.0f * s, botRowY + 2.5f * s),
-                                kTextSlate, metaBuf);
+                const float metaX = r0.x + 12.0f * s + stW + 10.0f * s;
+                const float metaFontFit = FitFontSize(font, metaBuf, textAreaRight - metaX, metaFont, 10.0f);
+                const std::string metaFit = FitTextEllipsis(font, metaBuf, metaFontFit,
+                                                            std::max(16.0f, textAreaRight - metaX));
+                const ImVec2 metaSz = font->CalcTextSizeA(metaFontFit, FLT_MAX, 0.0f, metaFit.c_str());
+                listDl->AddText(font, metaFontFit,
+                                ImVec2(metaX, botRowY + (stBadgeH - metaSz.y) * 0.5f),
+                                kTextSlate, metaFit.c_str());
 
                 listDl->PopClipRect();
                 ImGui::SetCursorScreenPos(r0);
