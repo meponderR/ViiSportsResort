@@ -1565,6 +1565,9 @@ int RuntimeMain(int argc, char** argv) {
 
     try {
         bool cliDeterministic = false;
+        bool cliForceLobby = false;
+        bool cliNoLobby = false;
+        bool cliNoVr = false;
         bool sawNetplayHost = false;
         bool sawNetplayClient = false;
         std::optional<mkw::netplay::Role> cliNetplayRole;
@@ -1604,6 +1607,12 @@ int RuntimeMain(int argc, char** argv) {
             };
             if (arg == "--smoke-test") {
                 // Already recorded in g_smokeTest above.
+            } else if (arg == "--lobby") {
+                cliForceLobby = true;
+            } else if (arg == "--no-lobby") {
+                cliNoLobby = true;
+            } else if (arg == "--no-vr") {
+                cliNoVr = true;
             } else if (arg == "--deterministic") {
                 cliDeterministic = true;
             } else if (arg == "--netplay-host") {
@@ -1649,8 +1658,9 @@ int RuntimeMain(int argc, char** argv) {
                 cliUserData = RuntimeConfigFile::PathFromUtf8(requireValue());
             } else {
                 throw std::invalid_argument(std::string("Unknown command-line option '") + argv[i] +
-                                            "'; accepted options are --smoke-test, --deterministic, --netplay-host, "
-                                            "--netplay-client <ip>, --netplay-port <port>, --netplay-peer-port <port>, "
+                                            "'; accepted options are --smoke-test, --lobby, --no-lobby, --no-vr, "
+                                            "--deterministic, --netplay-host, --netplay-client <ip>, "
+                                            "--netplay-port <port>, --netplay-peer-port <port>, "
                                             "--player-index <0..3>, --players <1..4>, --input-delay <frames>, "
                                             "--desync-interval <frames> and --user-data <dir>; other settings come from Config.toml.");
             }
@@ -1658,11 +1668,16 @@ int RuntimeMain(int argc, char** argv) {
         if (sawNetplayHost && sawNetplayClient) {
             throw std::invalid_argument("--netplay-host and --netplay-client are mutually exclusive.");
         }
+        if (cliForceLobby && cliNoLobby) {
+            throw std::invalid_argument("--lobby and --no-lobby are mutually exclusive.");
+        }
         RuntimeConfigFile::LogLoadedConfig();
+        // Netplay / deterministic-clock configuration: Config.toml [netplay]
+        // supplies the defaults, the CLI options above override them. Applied
+        // either via the pre-boot Wuhu Lobby or directly below before GxThread
+        // and guest boot.
+        mkw::netplay::Config pendingNetplayConfig{};
         {
-            // Netplay / deterministic-clock configuration: Config.toml [netplay]
-            // supplies the defaults, the CLI options above override them.
-            mkw::netplay::Config netplayConfig{};
             mkw::netplay::Role netplayRole = mkw::netplay::Role::Off;
             const std::string configRole = RuntimeConfigFile::NetplayRole("off");
             if (configRole == "host") {
@@ -1673,46 +1688,36 @@ int RuntimeMain(int argc, char** argv) {
             if (cliNetplayRole) {
                 netplayRole = *cliNetplayRole;
             }
-            netplayConfig.role = netplayRole;
-            netplayConfig.deterministic_clock =
+            pendingNetplayConfig.role = netplayRole;
+            pendingNetplayConfig.deterministic_clock =
                 cliDeterministic || RuntimeConfigFile::NetplayDeterministic(false);
-            netplayConfig.peer_host = cliPeerHost ? *cliPeerHost : RuntimeConfigFile::NetplayPeerHost();
+            pendingNetplayConfig.peer_host = cliPeerHost ? *cliPeerHost : RuntimeConfigFile::NetplayPeerHost();
             const uint16_t defaultLocalPort = netplayRole == mkw::netplay::Role::Client ? 27889 : 27888;
             const uint16_t defaultPeerPort = netplayRole == mkw::netplay::Role::Client ? 27888 : 27889;
-            netplayConfig.local_port =
+            pendingNetplayConfig.local_port =
                 cliLocalPort.value_or(RuntimeConfigFile::NetplayLocalPort(defaultLocalPort));
-            netplayConfig.peer_port =
+            pendingNetplayConfig.peer_port =
                 cliPeerPort.value_or(RuntimeConfigFile::NetplayPeerPort(defaultPeerPort));
             const uint8_t defaultPlayerIndex = netplayRole == mkw::netplay::Role::Client ? 1 : 0;
-            netplayConfig.local_player_index =
+            pendingNetplayConfig.local_player_index =
                 cliPlayerIndex.value_or(RuntimeConfigFile::NetplayPlayerIndex(defaultPlayerIndex));
             const uint8_t defaultPlayerCount = netplayRole == mkw::netplay::Role::Off ? 1 : 2;
-            netplayConfig.player_count =
+            pendingNetplayConfig.player_count =
                 cliPlayerCount.value_or(RuntimeConfigFile::NetplayPlayerCount(defaultPlayerCount));
-            netplayConfig.input_delay_frames = cliInputDelay.value_or(RuntimeConfigFile::NetplayInputDelay(2));
-            netplayConfig.desync_check_interval =
+            pendingNetplayConfig.input_delay_frames =
+                cliInputDelay.value_or(RuntimeConfigFile::NetplayInputDelay(2));
+            pendingNetplayConfig.desync_check_interval =
                 cliDesyncInterval.value_or(RuntimeConfigFile::NetplayDesyncInterval(30));
             if (cliUserData) {
-                netplayConfig.user_data_dir = RuntimeConfigFile::PathToUtf8(*cliUserData);
+                pendingNetplayConfig.user_data_dir = RuntimeConfigFile::PathToUtf8(*cliUserData);
             } else if (const auto& userDataOverride = RuntimeConfigFile::UserDataDirOverride()) {
-                netplayConfig.user_data_dir = RuntimeConfigFile::PathToUtf8(*userDataOverride);
-            }
-            if (!mkw::netplay::Initialize(netplayConfig)) {
-                throw std::runtime_error("[netplay] failed to initialize the UDP socket; see [netplay] logs above.");
-            }
-            if (mkw::netplay::IsDeterministicClockActive()) {
-                ConfigureDeterministicFloatEnv();
-            }
-            if (netplayRole != mkw::netplay::Role::Off) {
-                // Discovering the NAND root creates the managed NAND and its
-                // setting.txt, which the handshake hashes and, if needed,
-                // streams from the host to the client before guest boot.
-                const std::filesystem::path nandRoot = RuntimeNandPath::DiscoverNandRootPath();
-                if (!mkw::netplay::PerformHandshakeAndSyncNand(nandRoot)) {
-                    throw std::runtime_error("[netplay] handshake / NAND sync failed; see [netplay] logs above.");
-                }
+                pendingNetplayConfig.user_data_dir = RuntimeConfigFile::PathToUtf8(*userDataOverride);
             }
         }
+        const bool runLobby =
+            cliForceLobby ||
+            (!cliNoLobby && !sawNetplayHost && !sawNetplayClient && !cliDeterministic &&
+             RuntimeConfigFile::NetplayShowLobby(true));
         if (RuntimeConfigFile::DiscordPresenceEnabled()) {
             DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), "Wii Sports Resort");
         }
@@ -1815,14 +1820,19 @@ int RuntimeMain(int argc, char** argv) {
             }
         }
         const mkw::vr::OpenXRStartupResult openxrStartup =
-            mkw::vr::OpenXRPrepareAurora(auroraConfig);
+            cliNoVr ? mkw::vr::OpenXRStartupResult::Unavailable
+                    : mkw::vr::OpenXRPrepareAurora(auroraConfig);
         if (openxrStartup == mkw::vr::OpenXRStartupResult::Unavailable) {
-            const std::string error = mkw::vr::OpenXRLastError();
-            if (!g_smokeTest) {
-                FailWithoutHeadset(error);
+            if (cliNoVr) {
+                RT_LOG(RT_TAG_RUNTIME) << "OpenXR disabled via --no-vr; running on desktop." << std::endl;
+            } else {
+                const std::string error = mkw::vr::OpenXRLastError();
+                if (!g_smokeTest) {
+                    FailWithoutHeadset(error);
+                }
+                RT_LOG(RT_TAG_RUNTIME) << "OpenXR unavailable; the smoke test continues without it: "
+                                       << error << std::endl;
             }
-            RT_LOG(RT_TAG_RUNTIME) << "OpenXR unavailable; the smoke test continues without it: "
-                                   << error << std::endl;
         }
         const AuroraBackend requestedBackend = auroraConfig.desiredBackend;
 
@@ -1847,24 +1857,6 @@ int RuntimeMain(int argc, char** argv) {
             RT_LOG(RT_TAG_RUNTIME) << "graphics backend: " << backendDisplayName(auroraInfo.backend)
                       << std::endl;
         }
-        aurora_set_frame_worker_wait_callback(ServiceGuestTimingDuringAuroraFrameWait);
-        GxGuestWrite::InstallAuroraHooks();
-        GxThread::Configure(RuntimeConfigFile::GxThread());
-        aurora_set_gx_deindex_vertices(RuntimeConfigFile::DeindexVertices());
-        aurora_set_gx_geometry_cache_mb(RuntimeConfigFile::GeometryCacheMb());
-        aurora_set_gx_native_vertex_input(RuntimeConfigFile::NativeVertexInput());
-        GxThread::SetWaitCallback(ServiceGuestTimingDuringAuroraFrameWait);
-        GxThread::Start();
-        if (GxThread::Enabled()) {
-            // The GX thread is aurora's producer: the game thread never waits
-            // inside aurora any more, and it pumps SDL itself (aurora_update).
-            aurora_set_frame_worker_wait_callback(nullptr);
-            aurora_set_host_event_pump(true);
-        }
-        aurora_set_frame_log_callback(GxThreadFrameLog);
-        // The desktop overlay's ImGui frames belong to this thread from the
-        // first frame on; the seal replays a copy of their draw data.
-        aurora_imgui_host_frame_begin();
         UpdateMkwDynamicAspectSurface(auroraInfo.windowSize.native_fb_width,
                                       auroraInfo.windowSize.native_fb_height);
         settings_overlay::InitializeRuntimeSettings();
@@ -1897,6 +1889,68 @@ int RuntimeMain(int argc, char** argv) {
                 << error << std::endl;
         }
 
+        if (runLobby) {
+            // Drive Aurora frames directly from the main thread during the
+            // pre-boot Wuhu Lobby (before GxThread::Start() spawns a producer).
+            aurora_set_host_event_pump(false);
+            const std::filesystem::path nandRoot = RuntimeNandPath::DiscoverNandRootPath();
+            if (!settings_overlay::RunPreBootLobby(pendingNetplayConfig, nandRoot)) {
+                mkw::netplay::StopDiscovery();
+                WindowPlacementPersistence::Flush(true);
+                SteamInputLayout::Release();
+                mkw::vr::OpenXRShutdownBeforeAurora();
+                aurora_shutdown();
+                mkw::netplay::Shutdown();
+                DiscordPresence::Shutdown();
+                SetRuntimeExitCodeImpl(0);
+                ShutdownProcessTranscript();
+                return 0;
+            }
+            if (!mkw::netplay::IsNetplayEnabled()) {
+                if (!mkw::netplay::Initialize(pendingNetplayConfig)) {
+                    throw std::runtime_error("[netplay] failed to initialize netplay after lobby.");
+                }
+            }
+            if (mkw::netplay::IsDeterministicClockActive()) {
+                ConfigureDeterministicFloatEnv();
+            }
+        } else {
+            if (!mkw::netplay::Initialize(pendingNetplayConfig)) {
+                throw std::runtime_error("[netplay] failed to initialize the UDP socket; see [netplay] logs above.");
+            }
+            if (mkw::netplay::IsDeterministicClockActive()) {
+                ConfigureDeterministicFloatEnv();
+            }
+            if (pendingNetplayConfig.role != mkw::netplay::Role::Off) {
+                // Discovering the NAND root creates the managed NAND and its
+                // setting.txt, which the handshake hashes and, if needed,
+                // streams from the host to the client before guest boot.
+                const std::filesystem::path nandRoot = RuntimeNandPath::DiscoverNandRootPath();
+                if (!mkw::netplay::PerformHandshakeAndSyncNand(nandRoot)) {
+                    throw std::runtime_error("[netplay] handshake / NAND sync failed; see [netplay] logs above.");
+                }
+            }
+        }
+
+        aurora_set_frame_worker_wait_callback(ServiceGuestTimingDuringAuroraFrameWait);
+        GxGuestWrite::InstallAuroraHooks();
+        GxThread::Configure(RuntimeConfigFile::GxThread());
+        aurora_set_gx_deindex_vertices(RuntimeConfigFile::DeindexVertices());
+        aurora_set_gx_geometry_cache_mb(RuntimeConfigFile::GeometryCacheMb());
+        aurora_set_gx_native_vertex_input(RuntimeConfigFile::NativeVertexInput());
+        GxThread::SetWaitCallback(ServiceGuestTimingDuringAuroraFrameWait);
+        GxThread::Start();
+        if (GxThread::Enabled()) {
+            // The GX thread is aurora's producer: the game thread never waits
+            // inside aurora any more, and it pumps SDL itself (aurora_update).
+            aurora_set_frame_worker_wait_callback(nullptr);
+            aurora_set_host_event_pump(true);
+        }
+        aurora_set_frame_log_callback(GxThreadFrameLog);
+        // The desktop overlay's ImGui frames belong to this thread from the
+        // first frame on; the seal replays a copy of their draw data.
+        aurora_imgui_host_frame_begin();
+
         auto entry = ResolveEntry();
         InitializePersistentCpuContext();
         auto& cpu = GetPersistentCpuContext();
@@ -1927,6 +1981,7 @@ int RuntimeMain(int argc, char** argv) {
         GxThread::Stop();
         mkw::vr::OpenXRShutdownBeforeAurora();
         aurora_shutdown();
+        mkw::netplay::StopDiscovery();
         mkw::netplay::Shutdown();
         DiscordPresence::Shutdown();
         SetRuntimeExitCodeImpl(0);
@@ -1949,6 +2004,7 @@ int RuntimeMain(int argc, char** argv) {
         GxThread::Stop();
         mkw::vr::OpenXRShutdownBeforeAurora();
         aurora_shutdown();
+        mkw::netplay::StopDiscovery();
         mkw::netplay::Shutdown();
         DiscordPresence::Shutdown();
         ShutdownProcessTranscript();
@@ -1965,6 +2021,7 @@ int RuntimeMain(int argc, char** argv) {
         GxThread::Stop();
         mkw::vr::OpenXRShutdownBeforeAurora();
         aurora_shutdown();
+        mkw::netplay::StopDiscovery();
         mkw::netplay::Shutdown();
         DiscordPresence::Shutdown();
         ShutdownProcessTranscript();

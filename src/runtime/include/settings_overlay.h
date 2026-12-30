@@ -1,11 +1,20 @@
 #pragma once
 
+#include "netplay/wsr_netplay.h"
+
 #include <aurora/aurora.h>
 #include <aurora/event.h>
+
+#include <filesystem>
 
 namespace settings_overlay {
 // Apply persistent controller settings once Aurora has discovered host devices.
 void InitializeRuntimeSettings() noexcept;
+// Run the pre-boot Wuhu Island multiplayer lobby on desktop and (when running)
+// on the VR floating stereo panel. Returns true when the user chose Solo or
+// completed a Host/Client handshake so the game can boot; returns false when
+// the user closed the window or clicked Quit.
+bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::path& nandRoot);
 // Draw the F10 settings bar before each Aurora present.
 void HandleEvents(const AuroraEvent* events) noexcept;
 void Draw() noexcept;

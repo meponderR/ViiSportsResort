@@ -23,7 +23,9 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -36,11 +38,16 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
 #else
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -65,6 +72,11 @@ constexpr auto kRetransmitInterval = std::chrono::milliseconds(15);
 constexpr auto kStallWarnAfter = std::chrono::seconds(2);
 constexpr auto kChunkAckTimeout = std::chrono::milliseconds(500);
 constexpr auto kReadyInterval = std::chrono::milliseconds(500);
+constexpr auto kDiscoveryProbeInterval = std::chrono::milliseconds(800);
+constexpr auto kDiscoveryReplyWindow = std::chrono::milliseconds(80);
+constexpr auto kChannelRemoteTtl = std::chrono::milliseconds(2500);
+constexpr auto kDiscoveredRoomTtl = std::chrono::milliseconds(3500);
+constexpr uint32_t kPeerLostThresholdMs = 4000u;
 
 enum class PacketType : uint16_t {
     Hello = 1,
@@ -77,6 +89,10 @@ enum class PacketType : uint16_t {
     ReadyAck = 8,
     InputBundle = 9,
     Hash = 10,
+    DiscoverAnnounce = 11,
+    DiscoverQuery = 12,
+    ChannelProbe = 13,
+    ChannelProbeReply = 14,
 };
 
 #pragma pack(push, 1)
@@ -138,10 +154,27 @@ struct FileDonePayload {
     uint32_t fileId = 0;
     uint32_t ok = 0;
 };
+
+struct DiscoverPayload {
+    uint64_t sessionId = 0;
+    uint64_t probeTimestampUs = 0;
+    uint32_t buildHash = 0;
+    uint16_t hostPort = 0;
+    uint16_t clientPort = 0;
+    uint8_t channelIndex = 0xFF;
+    uint8_t currentPlayers = 1;
+    uint8_t maxPlayers = 2;
+    uint8_t inputDelayFrames = 2;
+    uint8_t roomState = 0;
+    uint8_t platform = 0;
+    uint8_t pad[2] = {0, 0};
+    char roomName[32] = {};
+};
 #pragma pack(pop)
 
 static_assert(sizeof(WireHeader) == 32, "WireHeader layout changed");
 static_assert(sizeof(NetPlayerInput) == 192, "NetPlayerInput wire layout changed");
+static_assert(sizeof(DiscoverPayload) == 64, "DiscoverPayload layout changed");
 
 struct LocalVrSportState {
     uint8_t vr_sport_flags = 0;
@@ -189,6 +222,7 @@ constexpr SocketHandle kInvalidSocket = -1;
 Config g_config;
 std::mutex g_mutex;        // guards g_config, rings, inputs, peer address, hash states
 std::mutex g_socketMutex;  // guards g_socket
+std::mutex g_winsockMutex; // guards g_winsockStarted
 
 SocketHandle g_socket = kInvalidSocket;
 bool g_winsockStarted = false;
@@ -199,6 +233,7 @@ std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_netplayEnabled{false};
 std::atomic<bool> g_deterministicActive{false};
 std::atomic<bool> g_connected{false};
+std::atomic<uint8_t> g_role{0};
 std::atomic<uint8_t> g_localIndex{0};
 std::atomic<uint8_t> g_playerCount{1};
 std::atomic<uint8_t> g_remoteSlot{1};
@@ -212,6 +247,135 @@ std::atomic<uint64_t> g_rtcEpochSeconds{1767225600ULL};
 std::atomic<uint64_t> g_lastSyncHash{0};
 std::atomic<uint32_t> g_desyncCount{0};
 std::array<std::atomic<bool>, kMaxPlayers> g_slotRumble{false, false, false, false};
+
+// Live peer health / RTT diagnostics
+std::atomic<bool> g_peerLost{false};
+std::atomic<uint32_t> g_stallMs{0};
+std::atomic<uint32_t> g_rttMs{0};
+std::atomic<int64_t> g_lastRemotePacketUs{0};
+std::atomic<uint32_t> g_lastPeerTsMs32{0};
+std::atomic<uint32_t> g_lastPeerTsRecvMs32{0};
+
+// Async cancellable handshake state
+std::atomic<bool> g_handshakeCancel{false};
+std::thread g_handshakeThread;
+std::mutex g_handshakeMutex;
+HandshakeStatus g_handshakeStatus{};
+
+// Multi-room LAN discovery & 10-channel fast probe state
+struct DiscoveredRoomEntry {
+    DiscoveredRoom room{};
+    Clock::time_point lastSeen{};
+    bool hasMeasuredPing = false;
+};
+
+std::atomic<uint64_t> g_localSessionId{0};
+std::mutex g_discoveryMutex;
+std::thread g_discoveryThread;
+std::atomic<bool> g_discoveryStop{false};
+std::atomic<bool> g_probeNow{false};
+SocketHandle g_discoveryProbeSock = kInvalidSocket;
+SocketHandle g_discoveryListenSock = kInvalidSocket;
+bool g_discoveryHosting = false;
+std::string g_discoveryRoomName = "WSR Room";
+uint8_t g_discoveryChannelIndex = 0xFF;
+uint16_t g_discoveryHostPort = kChannelBaseHostPort;
+uint16_t g_discoveryClientPort = kChannelBaseHostPort + 1u;
+uint8_t g_discoveryCurrentPlayers = 0;
+uint8_t g_discoveryMaxPlayers = 2;
+uint8_t g_discoveryInputDelay = 2;
+RoomState g_discoveryRoomState = RoomState::Free;
+std::string g_discoveryTargetIp;
+sockaddr_in g_discoveryTargetAddr{};
+bool g_discoveryTargetValid = false;
+std::map<std::string, DiscoveredRoomEntry> g_discoveredRooms;
+std::array<ChannelStatus, kChannelCount> g_channelStatuses{};
+std::array<Clock::time_point, kChannelCount> g_channelLastRemoteSeen{};
+std::array<bool, kChannelCount> g_channelHasRemote{};
+bool g_channelStatusesInitialized = false;
+
+uint64_t NowSteadyUs() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count());
+}
+
+uint32_t NowSteadyMs32() noexcept {
+    const uint32_t ms = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
+    return ms == 0u ? 1u : ms;
+}
+
+uint64_t LocalSessionId() noexcept {
+    uint64_t id = g_localSessionId.load(std::memory_order_acquire);
+    if (id != 0) {
+        return id;
+    }
+    uint64_t candidate = NowSteadyUs();
+    try {
+        std::random_device rd;
+        const uint64_t r1 = static_cast<uint64_t>(rd());
+        const uint64_t r2 = static_cast<uint64_t>(rd());
+        candidate ^= (r1 << 32) ^ r2;
+    } catch (...) {
+        candidate ^= 0x9E3779B97F4A7C15ULL;
+    }
+    if (candidate == 0) {
+        candidate = 1;
+    }
+    uint64_t expected = 0;
+    if (g_localSessionId.compare_exchange_strong(expected, candidate, std::memory_order_acq_rel)) {
+        return candidate;
+    }
+    return expected;
+}
+
+uint8_t InferChannelIndex(uint16_t hostPort) noexcept {
+    if (hostPort >= kChannelBaseHostPort &&
+        hostPort < static_cast<uint16_t>(kChannelBaseHostPort + kChannelCount * 2u) &&
+        ((hostPort - kChannelBaseHostPort) % 2u) == 0u) {
+        return static_cast<uint8_t>((hostPort - kChannelBaseHostPort) / 2u);
+    }
+    return 0xFFu;
+}
+
+std::string FormatIpv4(const sockaddr_in& addr) {
+    char buf[INET_ADDRSTRLEN]{};
+    if (::inet_ntop(AF_INET, const_cast<in_addr*>(&addr.sin_addr), buf, sizeof(buf)) != nullptr) {
+        return std::string(buf);
+    }
+    return "";
+}
+
+void EnsureChannelStatusesInitLocked() {
+    if (g_channelStatusesInitialized) {
+        return;
+    }
+    for (uint32_t ch = 0; ch < kChannelCount; ++ch) {
+        g_channelStatuses[ch] = ChannelStatus{};
+        g_channelStatuses[ch].channel_index = static_cast<uint8_t>(ch);
+        g_channelStatuses[ch].host_port = ChannelHostPort(ch);
+        g_channelStatuses[ch].client_port = ChannelClientPort(ch);
+        g_channelStatuses[ch].state = RoomState::Free;
+        g_channelStatuses[ch].probed = false;
+        g_channelHasRemote[ch] = false;
+    }
+    g_channelStatusesInitialized = true;
+}
+
+void SetHandshakeStatus(HandshakeStage stage, int fileIndex, int totalFiles, float fileProgress,
+                        std::string message) {
+    std::lock_guard<std::mutex> lock(g_handshakeMutex);
+    g_handshakeStatus.stage = stage;
+    g_handshakeStatus.file_index = fileIndex;
+    g_handshakeStatus.total_files = totalFiles;
+    g_handshakeStatus.file_progress = std::clamp(fileProgress, 0.0f, 1.0f);
+    g_handshakeStatus.message = std::move(message);
+}
+
+void NoteRemotePacketReceived() noexcept {
+    g_lastRemotePacketUs.store(static_cast<int64_t>(NowSteadyUs()), std::memory_order_relaxed);
+    g_peerLost.store(false, std::memory_order_relaxed);
+}
 
 NetPlayerInput g_localInput{};
 LocalVrSportState g_localVrSport{};
@@ -465,16 +629,31 @@ bool ResolvePeerAddress(const std::string& host, uint16_t port, sockaddr_in& out
     return found;
 }
 
+void CloseRawSocket(SocketHandle& sock) noexcept {
+    if (sock != kInvalidSocket) {
+#ifdef _WIN32
+        ::closesocket(sock);
+#else
+        ::close(sock);
+#endif
+        sock = kInvalidSocket;
+    }
+}
+
+void DisableUdpConnReset(SocketHandle sock) noexcept {
+#ifdef _WIN32
+    BOOL newBehavior = FALSE;
+    DWORD bytesReturned = 0;
+    ::WSAIoctl(sock, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior), nullptr, 0, &bytesReturned, nullptr,
+               nullptr);
+#else
+    (void)sock;
+#endif
+}
+
 void CloseSocketLocked() {
     std::lock_guard<std::mutex> lock(g_socketMutex);
-    if (g_socket != kInvalidSocket) {
-#ifdef _WIN32
-        ::closesocket(g_socket);
-#else
-        ::close(g_socket);
-#endif
-        g_socket = kInvalidSocket;
-    }
+    CloseRawSocket(g_socket);
 }
 
 bool SetNonBlocking(SocketHandle sock) {
@@ -492,6 +671,7 @@ bool SetNonBlocking(SocketHandle sock) {
 
 bool EnsureWinsock() {
 #ifdef _WIN32
+    std::lock_guard<std::mutex> lock(g_winsockMutex);
     if (g_winsockStarted) {
         return true;
     }
@@ -515,28 +695,25 @@ bool OpenSocket(uint16_t localPort) {
         std::fprintf(stderr, "[netplay] socket() failed\n");
         return false;
     }
-    int reuse = 1;
-    ::setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#ifdef _WIN32
+    int exclusive = 1;
+    ::setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+#endif
+    DisableUdpConnReset(sock);
     sockaddr_in address{};
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_ANY);
     address.sin_port = htons(localPort);
     if (::bind(sock, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
         std::fprintf(stderr, "[netplay] bind port %u failed\n", static_cast<unsigned>(localPort));
-#ifdef _WIN32
-        ::closesocket(sock);
-#else
-        ::close(sock);
-#endif
+        SocketHandle tmp = sock;
+        CloseRawSocket(tmp);
         return false;
     }
     if (!SetNonBlocking(sock)) {
         std::fprintf(stderr, "[netplay] failed to set socket non-blocking\n");
-#ifdef _WIN32
-        ::closesocket(sock);
-#else
-        ::close(sock);
-#endif
+        SocketHandle tmp = sock;
+        CloseRawSocket(tmp);
         return false;
     }
     {
@@ -575,6 +752,34 @@ void WaitReadable(int milliseconds) {
     if (result <= 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+}
+
+bool SendPacketOnSocket(SocketHandle sock, const sockaddr_in& dest, PacketType type, uint32_t frame, uint64_t aux,
+                        const void* payload, size_t payloadSize) {
+    if (sock == kInvalidSocket || sizeof(WireHeader) + payloadSize > kMaxPacketSize) {
+        return false;
+    }
+    std::array<uint8_t, kMaxPacketSize> buffer{};
+    WireHeader header{};
+    header.type = static_cast<uint16_t>(type);
+    header.frame = frame;
+    header.senderSlot = g_localIndex.load(std::memory_order_relaxed);
+    header.rumbleMask = LocalRumbleMask();
+    header.aux = aux;
+    std::memcpy(buffer.data(), &header, sizeof(header));
+    if (payloadSize > 0 && payload != nullptr) {
+        std::memcpy(buffer.data() + sizeof(WireHeader), payload, payloadSize);
+    }
+    const size_t totalLen = sizeof(WireHeader) + payloadSize;
+    const int sent = ::sendto(sock, reinterpret_cast<const char*>(buffer.data()), static_cast<int>(totalLen), 0,
+                              reinterpret_cast<const sockaddr*>(&dest), sizeof(dest));
+    return sent == static_cast<int>(totalLen);
+}
+
+bool SendLockstepPacketTo(const sockaddr_in& dest, PacketType type, uint32_t frame, uint64_t aux, const void* payload,
+                          size_t payloadSize) {
+    std::lock_guard<std::mutex> lock(g_socketMutex);
+    return SendPacketOnSocket(g_socket, dest, type, frame, aux, payload, payloadSize);
 }
 
 bool SendRaw(const uint8_t* data, size_t length) {
@@ -620,36 +825,6 @@ struct Packet {
     sockaddr_in from{};
 };
 
-bool RecvPacket(Packet& packet) {
-    packet.length = 0;
-    std::memset(&packet.from, 0, sizeof(packet.from));
-    socklen_t fromLength = static_cast<socklen_t>(sizeof(packet.from));
-    int received = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_socketMutex);
-        if (g_socket == kInvalidSocket) {
-            return false;
-        }
-        received = ::recvfrom(g_socket, reinterpret_cast<char*>(packet.bytes.data()),
-                              static_cast<int>(packet.bytes.size()), 0,
-                              reinterpret_cast<sockaddr*>(&packet.from), &fromLength);
-    }
-    if (received < static_cast<int>(sizeof(WireHeader))) {
-        return false; // WOULDBLOCK / empty / truncated
-    }
-    packet.length = static_cast<size_t>(received);
-    std::memcpy(&packet.header, packet.bytes.data(), sizeof(packet.header));
-    if (packet.header.magic != kProtocolMagic || packet.header.version != kProtocolVersion) {
-        return false;
-    }
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        g_peerAddr = packet.from;
-        g_peerKnown = true;
-    }
-    return true;
-}
-
 template <typename T>
 bool PayloadAs(const Packet& packet, T& out) {
     if (packet.length < sizeof(WireHeader) + sizeof(T)) {
@@ -659,9 +834,162 @@ bool PayloadAs(const Packet& packet, T& out) {
     return true;
 }
 
+DiscoverPayload MakeLocalDiscoverPayload(uint64_t probeTimestampUs) {
+    DiscoverPayload payload{};
+    payload.sessionId = LocalSessionId();
+    payload.probeTimestampUs = probeTimestampUs;
+    payload.buildHash = BuildHash();
+    payload.platform = static_cast<uint8_t>(LocalPlatformKind());
+
+    bool useDiscovery = false;
+    std::string roomName;
+    RoomState state = RoomState::Waiting;
+    {
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        useDiscovery = g_discoveryHosting;
+        if (useDiscovery) {
+            payload.hostPort = g_discoveryHostPort;
+            payload.clientPort = g_discoveryClientPort;
+            payload.channelIndex = g_discoveryChannelIndex;
+            payload.currentPlayers = g_discoveryCurrentPlayers;
+            payload.maxPlayers = g_discoveryMaxPlayers;
+            payload.inputDelayFrames = g_discoveryInputDelay;
+            state = g_discoveryRoomState;
+            roomName = g_discoveryRoomName;
+        }
+    }
+    if (!useDiscovery) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        payload.hostPort = g_config.local_port;
+        payload.channelIndex = InferChannelIndex(g_config.local_port);
+        payload.clientPort = payload.channelIndex < kChannelCount
+                                 ? ChannelClientPort(payload.channelIndex)
+                                 : g_config.peer_port;
+        payload.maxPlayers = g_config.player_count;
+        payload.currentPlayers = g_connected.load(std::memory_order_relaxed) ? g_config.player_count : 1u;
+        payload.inputDelayFrames = static_cast<uint8_t>(std::min<uint32_t>(g_config.input_delay_frames, 255u));
+        state = g_connected.load(std::memory_order_relaxed) ? RoomState::InMatch : RoomState::Waiting;
+        roomName = g_config.room_name.empty() ? "WSR Room" : g_config.room_name;
+    }
+    if (payload.channelIndex >= kChannelCount) {
+        payload.channelIndex = InferChannelIndex(payload.hostPort);
+    }
+    if (state == RoomState::Free) {
+        state = g_connected.load(std::memory_order_relaxed) ? RoomState::InMatch : RoomState::Waiting;
+    }
+    if (payload.currentPlayers == 0) {
+        payload.currentPlayers = 1;
+    }
+    payload.roomState = static_cast<uint8_t>(state);
+    if (roomName.empty()) {
+        roomName = "WSR Room";
+    }
+    const size_t copyLen = std::min(roomName.size(), sizeof(payload.roomName) - 1);
+    std::memcpy(payload.roomName, roomName.data(), copyLen);
+    payload.roomName[copyLen] = '\0';
+    return payload;
+}
+
+bool RecvPacketOnSocket(SocketHandle sock, Packet& packet) {
+    if (sock == kInvalidSocket) {
+        return false;
+    }
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        packet.length = 0;
+        std::memset(&packet.from, 0, sizeof(packet.from));
+        socklen_t fromLength = static_cast<socklen_t>(sizeof(packet.from));
+        const int received = ::recvfrom(sock, reinterpret_cast<char*>(packet.bytes.data()),
+                                        static_cast<int>(packet.bytes.size()), 0,
+                                        reinterpret_cast<sockaddr*>(&packet.from), &fromLength);
+        if (received < 0) {
+#ifdef _WIN32
+            const int err = ::WSAGetLastError();
+            if (err == WSAECONNRESET || err == WSAEMSGSIZE) {
+                continue;
+            }
+#endif
+            return false;
+        }
+        if (received < static_cast<int>(sizeof(WireHeader))) {
+            continue;
+        }
+        packet.length = static_cast<size_t>(received);
+        std::memcpy(&packet.header, packet.bytes.data(), sizeof(packet.header));
+        if (packet.header.magic != kProtocolMagic || packet.header.version != kProtocolVersion) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+bool RecvPacketFrom(Packet& packet, sockaddr_in& senderAddr) {
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lock(g_socketMutex);
+        ok = RecvPacketOnSocket(g_socket, packet);
+    }
+    if (ok) {
+        senderAddr = packet.from;
+    }
+    return ok;
+}
+
+bool RecvPacket(Packet& packet) {
+    for (int i = 0; i < 64; ++i) {
+        sockaddr_in sender{};
+        if (!RecvPacketFrom(packet, sender)) {
+            return false;
+        }
+        const auto type = static_cast<PacketType>(packet.header.type);
+        if (type == PacketType::ChannelProbe) {
+            if (static_cast<Role>(g_role.load(std::memory_order_relaxed)) == Role::Host) {
+                DiscoverPayload req{};
+                PayloadAs(packet, req);
+                const DiscoverPayload reply = MakeLocalDiscoverPayload(req.probeTimestampUs);
+                SendLockstepPacketTo(sender, PacketType::ChannelProbeReply, 0, 0, &reply, sizeof(reply));
+            }
+            continue;
+        }
+        if (type == PacketType::DiscoverAnnounce || type == PacketType::DiscoverQuery ||
+            type == PacketType::ChannelProbeReply) {
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            if (type == PacketType::Hello && g_connected.load(std::memory_order_relaxed) &&
+                g_config.role == Role::Host && g_peerKnown &&
+                (g_peerAddr.sin_addr.s_addr != sender.sin_addr.s_addr || g_peerAddr.sin_port != sender.sin_port)) {
+                // Do not let an unrelated late joiner hijack an active match peer address.
+                continue;
+            }
+            g_peerAddr = sender;
+            g_peerKnown = true;
+        }
+        return true;
+    }
+    return false;
+}
+
 void HandleInputBundle(const Packet& packet) {
     if (packet.length < sizeof(WireHeader) + sizeof(uint32_t)) {
         return;
+    }
+    NoteRemotePacketReceived();
+    if (packet.header.aux != 0) {
+        const uint32_t nowMs = NowSteadyMs32();
+        const uint32_t peerTs = static_cast<uint32_t>(packet.header.aux & 0xFFFFFFFFULL);
+        const uint32_t echoedTs = static_cast<uint32_t>((packet.header.aux >> 32) & 0xFFFFFFFFULL);
+        if (peerTs != 0) {
+            g_lastPeerTsMs32.store(peerTs, std::memory_order_relaxed);
+            g_lastPeerTsRecvMs32.store(nowMs, std::memory_order_relaxed);
+        }
+        if (echoedTs != 0) {
+            const uint32_t sampleRtt = nowMs - echoedTs;
+            if (sampleRtt <= 5000u) {
+                g_rttMs.store(sampleRtt, std::memory_order_relaxed);
+            }
+        }
     }
     uint32_t count = 0;
     std::memcpy(&count, packet.bytes.data() + sizeof(WireHeader), sizeof(count));
@@ -703,6 +1031,7 @@ void PollSocket() {
             HandleInputBundle(packet);
             break;
         case PacketType::Hash:
+            NoteRemotePacketReceived();
             RecordRemoteHash(packet.header.frame, packet.header.aux);
             break;
         default:
@@ -725,7 +1054,21 @@ bool SendInputBundle(const std::array<NetPlayerInput, kBundleFrames>& entries, u
         std::memcpy(payload.data() + sizeof(uint32_t) + i * sizeof(NetPlayerInput), &entries[i],
                     sizeof(NetPlayerInput));
     }
-    return SendPacket(PacketType::InputBundle, latestFrame, 0, payload.data(), payload.size());
+    const uint32_t nowMs = NowSteadyMs32();
+    const uint32_t peerTs = g_lastPeerTsMs32.load(std::memory_order_relaxed);
+    const uint32_t peerRecvMs = g_lastPeerTsRecvMs32.load(std::memory_order_relaxed);
+    uint32_t echoedTs = 0;
+    if (peerTs != 0 && peerRecvMs != 0) {
+        const uint32_t holdMs = nowMs - peerRecvMs;
+        if (holdMs <= 5000u) {
+            echoedTs = peerTs + holdMs;
+            if (echoedTs == 0) {
+                echoedTs = 1u;
+            }
+        }
+    }
+    const uint64_t aux = (static_cast<uint64_t>(echoedTs) << 32) | static_cast<uint64_t>(nowMs);
+    return SendPacket(PacketType::InputBundle, latestFrame, aux, payload.data(), payload.size());
 }
 
 constexpr uint32_t kSyncFileCount = 3u;
@@ -762,6 +1105,7 @@ HelloPayload MakeHelloPayload(const std::array<SyncFile, kSyncFileCount>& files,
     payload.saveHash = files[2].hash;
     payload.saveSize = files[2].size;
     payload.needsMask = needsMask;
+    payload.reserved = BuildHash();
     return payload;
 }
 
@@ -812,19 +1156,34 @@ void LogHandshakeComplete(const std::array<SyncFile, kSyncFileCount>& files) {
     std::fflush(stderr);
 }
 
+bool HandshakeCancelled() noexcept {
+    return g_handshakeCancel.load(std::memory_order_acquire);
+}
+
 bool StreamFileHost(uint32_t fileId, const SyncFile& info, const std::array<SyncFile, kSyncFileCount>& files,
                     uint32_t needsMask) {
+    const int uiFileIdx = static_cast<int>(fileId) + 1;
+    const std::string syncMsg = std::string("Syncing ") + info.name + "...";
     for (int attempt = 0; attempt < 3; ++attempt) {
+        if (HandshakeCancelled()) {
+            SetHandshakeStatus(HandshakeStage::Cancelled, uiFileIdx, static_cast<int>(kSyncFileCount), 0.0f,
+                               "Handshake cancelled");
+            return false;
+        }
         std::vector<uint8_t> bytes;
         if (!ReadFileBytes(info.hostPath, bytes)) {
             std::fprintf(stderr, "[netplay] host cannot read NAND file to stream: %s\n",
                          info.hostPath.string().c_str());
+            SetHandshakeStatus(HandshakeStage::Failed, uiFileIdx, static_cast<int>(kSyncFileCount), 0.0f,
+                               std::string("Cannot read ") + info.name);
             return false;
         }
         const uint64_t totalHash = Fnv1a(bytes.data(), bytes.size());
         const uint64_t totalSize = bytes.size();
         const uint32_t chunkCount =
             totalSize == 0 ? 0u : static_cast<uint32_t>((totalSize + kFileChunkSize - 1) / kFileChunkSize);
+        SetHandshakeStatus(HandshakeStage::SyncingFile, uiFileIdx, static_cast<int>(kSyncFileCount),
+                           chunkCount == 0 ? 1.0f : 0.0f, syncMsg);
         FileBeginPayload begin{};
         begin.totalSize = totalSize;
         begin.totalHash = totalHash;
@@ -836,6 +1195,11 @@ bool StreamFileHost(uint32_t fileId, const SyncFile& info, const std::array<Sync
         std::fflush(stderr);
         bool failed = false;
         for (uint32_t seq = 0; seq < chunkCount && !failed; ++seq) {
+            if (HandshakeCancelled()) {
+                SetHandshakeStatus(HandshakeStage::Cancelled, uiFileIdx, static_cast<int>(kSyncFileCount),
+                                   static_cast<float>(seq) / static_cast<float>(chunkCount), "Handshake cancelled");
+                return false;
+            }
             FileChunkPayload chunk{};
             chunk.offset = static_cast<uint64_t>(seq) * kFileChunkSize;
             chunk.totalSize = totalSize;
@@ -848,15 +1212,28 @@ bool StreamFileHost(uint32_t fileId, const SyncFile& info, const std::array<Sync
             std::memcpy(chunk.data, bytes.data() + static_cast<size_t>(chunk.offset), chunk.dataLen);
             bool acked = false;
             for (int sendAttempt = 0; sendAttempt < 60 && !acked; ++sendAttempt) {
+                if (HandshakeCancelled()) {
+                    SetHandshakeStatus(HandshakeStage::Cancelled, uiFileIdx, static_cast<int>(kSyncFileCount),
+                                       static_cast<float>(seq) / static_cast<float>(chunkCount),
+                                       "Handshake cancelled");
+                    return false;
+                }
                 SendPacket(PacketType::FileChunk, 0, 0, &chunk, sizeof(chunk));
                 const auto chunkDeadline = Clock::now() + kChunkAckTimeout;
                 while (Clock::now() < chunkDeadline && !acked) {
+                    if (HandshakeCancelled()) {
+                        SetHandshakeStatus(HandshakeStage::Cancelled, uiFileIdx, static_cast<int>(kSyncFileCount),
+                                           static_cast<float>(seq) / static_cast<float>(chunkCount),
+                                           "Handshake cancelled");
+                        return false;
+                    }
                     Packet packet;
                     if (RecvPacket(packet)) {
                         const auto type = static_cast<PacketType>(packet.header.type);
                         if (type == PacketType::FileAck) {
                             FileAckPayload ack{};
                             if (PayloadAs(packet, ack) && ack.fileId == fileId && ack.seq == seq) {
+                                NoteRemotePacketReceived();
                                 acked = true;
                             }
                         } else if (type == PacketType::Hello) {
@@ -869,7 +1246,13 @@ bool StreamFileHost(uint32_t fileId, const SyncFile& info, const std::array<Sync
             }
             if (!acked) {
                 std::fprintf(stderr, "[netplay] timed out waiting for ACK of %s chunk %u\n", info.name, seq);
+                SetHandshakeStatus(HandshakeStage::Failed, uiFileIdx, static_cast<int>(kSyncFileCount),
+                                   static_cast<float>(seq) / static_cast<float>(chunkCount),
+                                   std::string("Timed out syncing ") + info.name);
                 failed = true;
+            } else {
+                SetHandshakeStatus(HandshakeStage::SyncingFile, uiFileIdx, static_cast<int>(kSyncFileCount),
+                                   static_cast<float>(seq + 1u) / static_cast<float>(chunkCount), syncMsg);
             }
         }
         if (failed) {
@@ -880,6 +1263,11 @@ bool StreamFileHost(uint32_t fileId, const SyncFile& info, const std::array<Sync
         bool restart = false;
         bool done = false;
         while (Clock::now() < doneDeadline && !done && !restart) {
+            if (HandshakeCancelled()) {
+                SetHandshakeStatus(HandshakeStage::Cancelled, uiFileIdx, static_cast<int>(kSyncFileCount), 1.0f,
+                                   "Handshake cancelled");
+                return false;
+            }
             if (Clock::now() >= nextDoneResend) {
                 // The client's FILE_DONE may have been lost; resending the
                 // last chunk (or BEGIN for an empty file) makes it resend DONE.
@@ -906,6 +1294,7 @@ bool StreamFileHost(uint32_t fileId, const SyncFile& info, const std::array<Sync
                 if (type == PacketType::FileDone) {
                     FileDonePayload donePayload{};
                     if (PayloadAs(packet, donePayload) && donePayload.fileId == fileId) {
+                        NoteRemotePacketReceived();
                         if (donePayload.ok != 0) {
                             done = true;
                         } else {
@@ -928,23 +1317,49 @@ bool StreamFileHost(uint32_t fileId, const SyncFile& info, const std::array<Sync
         }
         if (!restart) {
             std::fprintf(stderr, "[netplay] timed out waiting for client FILE_DONE for %s\n", info.name);
+            SetHandshakeStatus(HandshakeStage::Failed, uiFileIdx, static_cast<int>(kSyncFileCount), 1.0f,
+                               std::string("Timed out finalizing ") + info.name);
             return false;
         }
     }
     return false;
 }
 
-bool HostHandshake(const std::array<SyncFile, kSyncFileCount>& files) {
+bool HostHandshake(const std::array<SyncFile, kSyncFileCount>& files, bool waitIndefinitelyForPeer) {
+    SetDiscoveryRoomState(RoomState::Waiting, 1);
+    uint16_t localPort = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        localPort = g_config.local_port;
+    }
+    SetHandshakeStatus(HandshakeStage::WaitingPeer, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                       "Waiting for peer on port " + std::to_string(localPort) + "...");
     const auto deadline = Clock::now() + kHandshakeTimeout;
     uint32_t needsMask = 0;
     bool haveHello = false;
-    while (Clock::now() < deadline && !haveHello) {
+    while ((waitIndefinitelyForPeer || Clock::now() < deadline) && !haveHello) {
+        if (HandshakeCancelled()) {
+            SetHandshakeStatus(HandshakeStage::Cancelled, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                               "Handshake cancelled");
+            return false;
+        }
         Packet packet;
         if (RecvPacket(packet)) {
             if (static_cast<PacketType>(packet.header.type) == PacketType::Hello) {
                 HelloPayload clientHello{};
                 if (!PayloadAs(packet, clientHello)) {
                     continue;
+                }
+                if (clientHello.reserved != 0 && clientHello.reserved != BuildHash()) {
+                    std::fprintf(stderr,
+                                 "[netplay] build hash mismatch from client: remote=0x%08x local=0x%08x\n",
+                                 clientHello.reserved, BuildHash());
+                    std::fflush(stderr);
+                    // Send HelloAck so the client also detects the version mismatch immediately.
+                    SendHelloPacket(PacketType::HelloAck, files, 0);
+                    SetHandshakeStatus(HandshakeStage::Failed, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                                       "Version mismatch between peers");
+                    return false;
                 }
                 needsMask = 0;
                 if (files[0].exists &&
@@ -963,6 +1378,7 @@ bool HostHandshake(const std::array<SyncFile, kSyncFileCount>& files) {
                     g_remoteSlot.store(static_cast<uint8_t>(clientHello.localIndex),
                                        std::memory_order_relaxed);
                 }
+                NoteRemotePacketReceived();
                 g_connected.store(true, std::memory_order_relaxed);
                 SendHelloPacket(PacketType::HelloAck, files, needsMask);
                 std::fprintf(stderr, "[netplay] client connected (player=%u); NAND sync mask=0x%x\n",
@@ -976,7 +1392,9 @@ bool HostHandshake(const std::array<SyncFile, kSyncFileCount>& files) {
     }
     if (!haveHello) {
         std::fprintf(stderr, "[netplay] handshake timed out waiting for client HELLO on port %u\n",
-                     static_cast<unsigned>(g_config.local_port));
+                     static_cast<unsigned>(localPort));
+        SetHandshakeStatus(HandshakeStage::Failed, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                           "Timed out waiting for peer");
         return false;
     }
     for (uint32_t fileId = 0; fileId < kSyncFileCount; ++fileId) {
@@ -987,10 +1405,21 @@ bool HostHandshake(const std::array<SyncFile, kSyncFileCount>& files) {
             return false;
         }
     }
+    SetHandshakeStatus(HandshakeStage::SyncingFile, static_cast<int>(kSyncFileCount),
+                       static_cast<int>(kSyncFileCount), 1.0f, "Finalizing connection...");
     const auto readyDeadline = Clock::now() + kHandshakeTimeout;
     auto nextReady = Clock::now();
+    auto lastReadySentAt = Clock::now();
+    bool readySent = false;
     while (Clock::now() < readyDeadline) {
+        if (HandshakeCancelled()) {
+            SetHandshakeStatus(HandshakeStage::Cancelled, static_cast<int>(kSyncFileCount),
+                               static_cast<int>(kSyncFileCount), 1.0f, "Handshake cancelled");
+            return false;
+        }
         if (Clock::now() >= nextReady) {
+            lastReadySentAt = Clock::now();
+            readySent = true;
             SendHelloPacket(PacketType::Ready, files, 0);
             nextReady = Clock::now() + kReadyInterval;
         }
@@ -998,6 +1427,15 @@ bool HostHandshake(const std::array<SyncFile, kSyncFileCount>& files) {
         if (RecvPacket(packet)) {
             const auto type = static_cast<PacketType>(packet.header.type);
             if (type == PacketType::ReadyAck) {
+                NoteRemotePacketReceived();
+                if (readySent) {
+                    const auto rttMs = static_cast<uint32_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - lastReadySentAt).count());
+                    g_rttMs.store(rttMs, std::memory_order_relaxed);
+                }
+                SetDiscoveryRoomState(RoomState::InMatch, g_playerCount.load(std::memory_order_relaxed));
+                SetHandshakeStatus(HandshakeStage::Ready, static_cast<int>(kSyncFileCount),
+                                   static_cast<int>(kSyncFileCount), 1.0f, "Connected");
                 LogHandshakeComplete(files);
                 return true;
             }
@@ -1011,12 +1449,22 @@ bool HostHandshake(const std::array<SyncFile, kSyncFileCount>& files) {
         WaitReadable(20);
     }
     std::fprintf(stderr, "[netplay] handshake timed out waiting for client READY_ACK\n");
+    SetHandshakeStatus(HandshakeStage::Failed, static_cast<int>(kSyncFileCount),
+                       static_cast<int>(kSyncFileCount), 1.0f, "Timed out waiting for peer ready");
     return false;
 }
 
-bool ReceiveFileClient(uint32_t fileId, const std::filesystem::path& targetPath, uint64_t& hashOut,
-                       uint64_t& sizeOut) {
+bool ReceiveFileClient(uint32_t fileId, const char* fileName, const std::filesystem::path& targetPath,
+                       uint64_t& hashOut, uint64_t& sizeOut) {
+    const int uiFileIdx = static_cast<int>(fileId) + 1;
+    const std::string recvMsg = std::string("Syncing ") + fileName + "...";
     for (int attempt = 0; attempt < 3; ++attempt) {
+        if (HandshakeCancelled()) {
+            SetHandshakeStatus(HandshakeStage::Cancelled, uiFileIdx, static_cast<int>(kSyncFileCount), 0.0f,
+                               "Handshake cancelled");
+            return false;
+        }
+        SetHandshakeStatus(HandshakeStage::SyncingFile, uiFileIdx, static_cast<int>(kSyncFileCount), 0.0f, recvMsg);
         std::vector<uint8_t> buffer;
         uint64_t totalSize = 0;
         uint64_t totalHash = 0;
@@ -1026,6 +1474,12 @@ bool ReceiveFileClient(uint32_t fileId, const std::filesystem::path& targetPath,
         uint32_t expectSeq = 0;
         const auto deadline = Clock::now() + kHandshakeTimeout;
         while (Clock::now() < deadline && !restart) {
+            if (HandshakeCancelled()) {
+                const float prog = chunkCount > 0 ? static_cast<float>(expectSeq) / static_cast<float>(chunkCount) : 0.0f;
+                SetHandshakeStatus(HandshakeStage::Cancelled, uiFileIdx, static_cast<int>(kSyncFileCount), prog,
+                                   "Handshake cancelled");
+                return false;
+            }
             Packet packet;
             if (!RecvPacket(packet)) {
                 WaitReadable(20);
@@ -1037,6 +1491,7 @@ bool ReceiveFileClient(uint32_t fileId, const std::filesystem::path& targetPath,
                 if (!PayloadAs(packet, begin)) {
                     continue;
                 }
+                NoteRemotePacketReceived();
                 if (begin.fileId != fileId) {
                     // Duplicate BEGIN for a file we already completed and whose
                     // FILE_DONE was lost: answer DONE again from the BEGIN totals.
@@ -1062,10 +1517,14 @@ bool ReceiveFileClient(uint32_t fileId, const std::filesystem::path& targetPath,
                     done.size = totalSize;
                     done.ok = (hash == totalHash) ? 1u : 0u;
                     if (done.ok != 0 && !WriteFileBytes(targetPath, buffer.data(), buffer.size())) {
+                        SetHandshakeStatus(HandshakeStage::Failed, uiFileIdx, static_cast<int>(kSyncFileCount), 1.0f,
+                                           std::string("Failed writing ") + fileName);
                         return false;
                     }
                     SendPacket(PacketType::FileDone, 0, 0, &done, sizeof(done));
                     if (done.ok != 0) {
+                        SetHandshakeStatus(HandshakeStage::SyncingFile, uiFileIdx, static_cast<int>(kSyncFileCount),
+                                           1.0f, recvMsg);
                         hashOut = hash;
                         sizeOut = totalSize;
                         return true;
@@ -1077,6 +1536,7 @@ bool ReceiveFileClient(uint32_t fileId, const std::filesystem::path& targetPath,
                 if (!PayloadAs(packet, chunk)) {
                     continue;
                 }
+                NoteRemotePacketReceived();
                 if (chunk.fileId != fileId) {
                     // Duplicate chunk for a completed file (its FILE_DONE was
                     // lost and the host resent): answer DONE from the chunk totals.
@@ -1105,6 +1565,10 @@ bool ReceiveFileClient(uint32_t fileId, const std::filesystem::path& targetPath,
                         std::memcpy(buffer.data() + offset, chunk.data, length);
                     }
                     ++expectSeq;
+                    const float prog = chunkCount > 0 ? static_cast<float>(expectSeq) / static_cast<float>(chunkCount)
+                                                      : 1.0f;
+                    SetHandshakeStatus(HandshakeStage::SyncingFile, uiFileIdx, static_cast<int>(kSyncFileCount), prog,
+                                       recvMsg);
                     FileAckPayload ack{};
                     ack.fileId = fileId;
                     ack.seq = chunk.seq;
@@ -1123,6 +1587,8 @@ bool ReceiveFileClient(uint32_t fileId, const std::filesystem::path& targetPath,
                         done.ok = (hash == totalHash) ? 1u : 0u;
                         if (done.ok != 0) {
                             if (!WriteFileBytes(targetPath, buffer.data(), buffer.size())) {
+                                SetHandshakeStatus(HandshakeStage::Failed, uiFileIdx, static_cast<int>(kSyncFileCount),
+                                                   1.0f, std::string("Failed writing ") + fileName);
                                 return false;
                             }
                             hashOut = hash;
@@ -1148,6 +1614,8 @@ bool ReceiveFileClient(uint32_t fileId, const std::filesystem::path& targetPath,
         }
         if (!restart) {
             std::fprintf(stderr, "[netplay] timed out receiving NAND file id=%u\n", fileId);
+            SetHandshakeStatus(HandshakeStage::Failed, uiFileIdx, static_cast<int>(kSyncFileCount), 0.0f,
+                               std::string("Timed out receiving ") + fileName);
             return false;
         }
     }
@@ -1161,12 +1629,30 @@ struct CompletedFile {
 };
 
 bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
+    std::string peerHost;
+    uint16_t peerPort = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        peerHost = g_config.peer_host;
+        peerPort = g_config.peer_port;
+    }
+    SetHandshakeStatus(HandshakeStage::WaitingPeer, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                       "Connecting to " + peerHost + ":" + std::to_string(peerPort) + "...");
     const auto deadline = Clock::now() + kHandshakeTimeout;
     auto nextHello = Clock::now();
+    auto lastHelloSentAt = Clock::now();
+    bool helloSent = false;
     uint32_t needsMask = 0;
     bool haveAck = false;
     while (Clock::now() < deadline && !haveAck) {
+        if (HandshakeCancelled()) {
+            SetHandshakeStatus(HandshakeStage::Cancelled, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                               "Handshake cancelled");
+            return false;
+        }
         if (Clock::now() >= nextHello) {
+            lastHelloSentAt = Clock::now();
+            helloSent = true;
             SendHelloPacket(PacketType::Hello, files, 0);
             nextHello = Clock::now() + kHelloInterval;
         }
@@ -1177,6 +1663,21 @@ bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
                 if (!PayloadAs(packet, hostHello)) {
                     continue;
                 }
+                if (hostHello.reserved != 0 && hostHello.reserved != BuildHash()) {
+                    std::fprintf(stderr,
+                                 "[netplay] build hash mismatch from host: remote=0x%08x local=0x%08x\n",
+                                 hostHello.reserved, BuildHash());
+                    std::fflush(stderr);
+                    SetHandshakeStatus(HandshakeStage::Failed, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                                       "Version mismatch between peers");
+                    return false;
+                }
+                if (helloSent) {
+                    const auto rttMs = static_cast<uint32_t>(
+                        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - lastHelloSentAt).count());
+                    g_rttMs.store(rttMs, std::memory_order_relaxed);
+                }
+                NoteRemotePacketReceived();
                 AdoptNegotiatedConfig(hostHello);
                 needsMask = hostHello.needsMask;
                 g_connected.store(true, std::memory_order_relaxed);
@@ -1188,11 +1689,13 @@ bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
             }
             continue;
         }
-        WaitReadable(10);
+        WaitReadable(20);
     }
     if (!haveAck) {
         std::fprintf(stderr, "[netplay] handshake timed out waiting for host HELLO_ACK at %s:%u\n",
-                     g_config.peer_host.c_str(), static_cast<unsigned>(g_config.peer_port));
+                     peerHost.c_str(), static_cast<unsigned>(peerPort));
+        SetHandshakeStatus(HandshakeStage::Failed, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                           "Timed out connecting to host");
         return false;
     }
     std::vector<CompletedFile> completed;
@@ -1202,7 +1705,7 @@ bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
         }
         uint64_t hash = 0;
         uint64_t size = 0;
-        if (!ReceiveFileClient(fileId, files[fileId].hostPath, hash, size)) {
+        if (!ReceiveFileClient(fileId, files[fileId].name, files[fileId].hostPath, hash, size)) {
             return false;
         }
         completed.push_back(CompletedFile{fileId, hash, size});
@@ -1213,17 +1716,27 @@ bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
                      static_cast<unsigned long long>(size));
         std::fflush(stderr);
     }
+    SetHandshakeStatus(HandshakeStage::SyncingFile, static_cast<int>(kSyncFileCount),
+                       static_cast<int>(kSyncFileCount), 1.0f, "Waiting for host ready...");
     const auto readyDeadline = Clock::now() + kHandshakeTimeout;
     while (Clock::now() < readyDeadline) {
+        if (HandshakeCancelled()) {
+            SetHandshakeStatus(HandshakeStage::Cancelled, static_cast<int>(kSyncFileCount),
+                               static_cast<int>(kSyncFileCount), 1.0f, "Handshake cancelled");
+            return false;
+        }
         Packet packet;
         if (RecvPacket(packet)) {
             const auto type = static_cast<PacketType>(packet.header.type);
             if (type == PacketType::Ready) {
+                NoteRemotePacketReceived();
                 HelloPayload ready{};
                 if (PayloadAs(packet, ready)) {
                     AdoptNegotiatedConfig(ready);
                 }
                 SendHelloPacket(PacketType::ReadyAck, files, 0);
+                SetHandshakeStatus(HandshakeStage::Ready, static_cast<int>(kSyncFileCount),
+                                   static_cast<int>(kSyncFileCount), 1.0f, "Connected");
                 LogHandshakeComplete(files);
                 return true;
             }
@@ -1264,12 +1777,479 @@ bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
         WaitReadable(20);
     }
     std::fprintf(stderr, "[netplay] handshake timed out waiting for host READY\n");
+    SetHandshakeStatus(HandshakeStage::Failed, static_cast<int>(kSyncFileCount),
+                       static_cast<int>(kSyncFileCount), 1.0f, "Timed out waiting for host ready");
     return false;
+}
+
+bool ResolveTargetIp(const std::string& ipText, sockaddr_in& out) {
+    std::memset(&out, 0, sizeof(out));
+    size_t begin = 0;
+    while (begin < ipText.size() && std::isspace(static_cast<unsigned char>(ipText[begin]))) {
+        ++begin;
+    }
+    size_t end = ipText.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(ipText[end - 1]))) {
+        --end;
+    }
+    if (begin >= end) {
+        return false;
+    }
+    const std::string trimmed = ipText.substr(begin, end - begin);
+    out.sin_family = AF_INET;
+    if (::inet_pton(AF_INET, trimmed.c_str(), &out.sin_addr) == 1) {
+        return true;
+    }
+    return ResolvePeerAddress(trimmed, 0, out);
+}
+
+void HandleDiscoveryPacket(SocketHandle recvSock, const Packet& packet) {
+    const auto type = static_cast<PacketType>(packet.header.type);
+    if (type == PacketType::DiscoverQuery || type == PacketType::ChannelProbe) {
+        bool hosting = false;
+        {
+            std::lock_guard<std::mutex> lock(g_discoveryMutex);
+            hosting = g_discoveryHosting;
+        }
+        if (!hosting) {
+            return;
+        }
+        DiscoverPayload req{};
+        PayloadAs(packet, req);
+        const DiscoverPayload reply = MakeLocalDiscoverPayload(req.probeTimestampUs);
+        const PacketType replyType =
+            (type == PacketType::DiscoverQuery) ? PacketType::DiscoverAnnounce : PacketType::ChannelProbeReply;
+        SendPacketOnSocket(recvSock, packet.from, replyType, 0, 0, &reply, sizeof(reply));
+        return;
+    }
+    if (type != PacketType::DiscoverAnnounce && type != PacketType::ChannelProbeReply) {
+        return;
+    }
+    DiscoverPayload payload{};
+    if (!PayloadAs(packet, payload)) {
+        return;
+    }
+    const uint64_t ownSession = LocalSessionId();
+    if (payload.sessionId != 0 && payload.sessionId == ownSession) {
+        return; // Ignore our own probes/announcements in remote discovery lists
+    }
+    const std::string senderIp = FormatIpv4(packet.from);
+    if (senderIp.empty()) {
+        return;
+    }
+    bool hasPing = false;
+    uint32_t pingMs = 0;
+    if (payload.probeTimestampUs != 0) {
+        const uint64_t nowUs = NowSteadyUs();
+        if (nowUs >= payload.probeTimestampUs && (nowUs - payload.probeTimestampUs) < 10000000ULL) {
+            const uint64_t deltaUs = nowUs - payload.probeTimestampUs;
+            pingMs = static_cast<uint32_t>(deltaUs / 1000ULL);
+            if (deltaUs > 0 && pingMs == 0 && senderIp != "127.0.0.1") {
+                pingMs = 1u;
+            }
+            hasPing = true;
+        }
+    }
+    const bool compatible = (payload.buildHash == 0 || payload.buildHash == BuildHash());
+    RoomState state = (payload.roomState <= static_cast<uint8_t>(RoomState::BuildMismatch))
+                          ? static_cast<RoomState>(payload.roomState)
+                          : RoomState::Waiting;
+    if (!compatible) {
+        state = RoomState::BuildMismatch;
+    }
+    const PlatformKind platform = (payload.platform <= static_cast<uint8_t>(PlatformKind::Other))
+                                      ? static_cast<PlatformKind>(payload.platform)
+                                      : PlatformKind::Other;
+    const uint8_t ch =
+        (payload.channelIndex < kChannelCount) ? payload.channelIndex : InferChannelIndex(payload.hostPort);
+    size_t nameLen = 0;
+    while (nameLen < sizeof(payload.roomName) && payload.roomName[nameLen] != '\0') {
+        ++nameLen;
+    }
+    std::string roomName(payload.roomName, nameLen);
+    if (roomName.empty()) {
+        roomName = "WSR Room";
+    }
+    const uint16_t hostPort = payload.hostPort != 0 ? payload.hostPort : kChannelBaseHostPort;
+    const uint16_t clientPort = payload.clientPort != 0
+                                    ? payload.clientPort
+                                    : (ch < kChannelCount ? ChannelClientPort(ch) : static_cast<uint16_t>(hostPort + 1u));
+    const auto now = Clock::now();
+    const std::string key = payload.sessionId != 0
+                                ? ("sid:" + std::to_string(payload.sessionId))
+                                : (senderIp + ":" + std::to_string(hostPort));
+
+    std::lock_guard<std::mutex> lock(g_discoveryMutex);
+    EnsureChannelStatusesInitLocked();
+    DiscoveredRoomEntry& entry = g_discoveredRooms[key];
+    const bool keepLoopback = (entry.room.ip == "127.0.0.1" && senderIp != "127.0.0.1" &&
+                               payload.sessionId != 0 && entry.room.session_id == payload.sessionId);
+    if (!keepLoopback) {
+        entry.room.ip = senderIp;
+    }
+    entry.room.name = roomName;
+    entry.room.host_port = hostPort;
+    entry.room.client_port = clientPort;
+    entry.room.channel_index = ch;
+    entry.room.current_players = payload.currentPlayers;
+    entry.room.max_players = payload.maxPlayers;
+    entry.room.input_delay_frames = payload.inputDelayFrames;
+    entry.room.state = state;
+    entry.room.platform = platform;
+    entry.room.build_hash = payload.buildHash;
+    entry.room.session_id = payload.sessionId;
+    entry.room.compatible = compatible;
+    if (hasPing) {
+        entry.room.ping_ms = pingMs;
+        entry.hasMeasuredPing = true;
+    }
+    entry.lastSeen = now;
+
+    if (ch < kChannelCount) {
+        const bool ownHosted = g_discoveryHosting && g_discoveryChannelIndex == ch;
+        if (!ownHosted) {
+            ChannelStatus& cs = g_channelStatuses[ch];
+            const bool sameSession = (payload.sessionId != 0 && cs.session_id == payload.sessionId);
+            const bool keepChanLoopback = sameSession && cs.host_ip == "127.0.0.1" && senderIp != "127.0.0.1";
+            cs.channel_index = ch;
+            cs.host_port = ChannelHostPort(ch);
+            cs.client_port = ChannelClientPort(ch);
+            cs.state = state;
+            cs.current_players = payload.currentPlayers;
+            cs.max_players = payload.maxPlayers;
+            cs.platform = platform;
+            if (!keepChanLoopback) {
+                cs.host_ip = senderIp;
+            }
+            cs.room_name = roomName;
+            cs.session_id = payload.sessionId;
+            cs.compatible = compatible;
+            if (hasPing) {
+                cs.ping_ms = pingMs;
+            } else if (!sameSession) {
+                cs.ping_ms = 0;
+            }
+            cs.probed = true;
+            g_channelLastRemoteSeen[ch] = now;
+            g_channelHasRemote[ch] = true;
+        }
+    }
+}
+
+void DrainDiscoverySockets(SocketHandle probeSock, SocketHandle listenSock, int waitMs) {
+    fd_set readable;
+    FD_ZERO(&readable);
+    SocketHandle maxSock = kInvalidSocket;
+    if (probeSock != kInvalidSocket) {
+        FD_SET(probeSock, &readable);
+        maxSock = probeSock;
+    }
+    if (listenSock != kInvalidSocket) {
+        FD_SET(listenSock, &readable);
+        if (maxSock == kInvalidSocket || listenSock > maxSock) {
+            maxSock = listenSock;
+        }
+    }
+    if (maxSock == kInvalidSocket) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(waitMs));
+        return;
+    }
+    timeval timeout{};
+    timeout.tv_sec = waitMs / 1000;
+    timeout.tv_usec = (waitMs % 1000) * 1000;
+#ifdef _WIN32
+    const int ready = ::select(static_cast<int>(maxSock) + 1, &readable, nullptr, nullptr, &timeout);
+#else
+    const int ready = ::select(maxSock + 1, &readable, nullptr, nullptr, &timeout);
+#endif
+    if (ready <= 0) {
+        return;
+    }
+    if (probeSock != kInvalidSocket && FD_ISSET(probeSock, &readable)) {
+        for (int i = 0; i < 64; ++i) {
+            Packet packet;
+            if (!RecvPacketOnSocket(probeSock, packet)) {
+                break;
+            }
+            HandleDiscoveryPacket(probeSock, packet);
+        }
+    }
+    if (listenSock != kInvalidSocket && FD_ISSET(listenSock, &readable)) {
+        for (int i = 0; i < 64; ++i) {
+            Packet packet;
+            if (!RecvPacketOnSocket(listenSock, packet)) {
+                break;
+            }
+            HandleDiscoveryPacket(listenSock, packet);
+        }
+    }
+}
+
+void SendDiscoveryProbeSweep(SocketHandle probeSock) {
+    if (probeSock == kInvalidSocket) {
+        return;
+    }
+    bool hosting = false;
+    bool targetValid = false;
+    sockaddr_in targetAddr{};
+    {
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        hosting = g_discoveryHosting;
+        targetValid = g_discoveryTargetValid;
+        targetAddr = g_discoveryTargetAddr;
+    }
+
+    sockaddr_in bcastAddr{};
+    bcastAddr.sin_family = AF_INET;
+    bcastAddr.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+
+    sockaddr_in loopbackAddr{};
+    loopbackAddr.sin_family = AF_INET;
+    loopbackAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    // 1. If hosting, broadcast DiscoverAnnounce on kDiscoveryPort.
+    if (hosting) {
+        bcastAddr.sin_port = htons(kDiscoveryPort);
+        const DiscoverPayload announce = MakeLocalDiscoverPayload(0);
+        SendPacketOnSocket(probeSock, bcastAddr, PacketType::DiscoverAnnounce, 0, 0, &announce, sizeof(announce));
+    }
+
+    // 2. Send DiscoverQuery to LAN broadcast (and optional unicast target IP).
+    {
+        DiscoverPayload query{};
+        query.sessionId = LocalSessionId();
+        query.probeTimestampUs = NowSteadyUs();
+        query.buildHash = BuildHash();
+        query.platform = static_cast<uint8_t>(LocalPlatformKind());
+        bcastAddr.sin_port = htons(kDiscoveryPort);
+        SendPacketOnSocket(probeSock, bcastAddr, PacketType::DiscoverQuery, 0, 0, &query, sizeof(query));
+        if (targetValid) {
+            sockaddr_in unicast = targetAddr;
+            unicast.sin_port = htons(kDiscoveryPort);
+            SendPacketOnSocket(probeSock, unicast, PacketType::DiscoverQuery, 0, 0, &query, sizeof(query));
+        }
+    }
+
+    // 3. Fast 10-channel occupancy probe to 127.0.0.1, 255.255.255.255, and optional unicast target IP.
+    const bool sendUnicastChannel = targetValid && targetAddr.sin_addr.s_addr != htonl(INADDR_LOOPBACK);
+    for (uint32_t ch = 0; ch < kChannelCount; ++ch) {
+        const uint16_t hostPort = ChannelHostPort(ch);
+        DiscoverPayload probe{};
+        probe.sessionId = LocalSessionId();
+        probe.probeTimestampUs = NowSteadyUs();
+        probe.buildHash = BuildHash();
+        probe.hostPort = hostPort;
+        probe.clientPort = ChannelClientPort(ch);
+        probe.channelIndex = static_cast<uint8_t>(ch);
+        probe.platform = static_cast<uint8_t>(LocalPlatformKind());
+
+        loopbackAddr.sin_port = htons(hostPort);
+        SendPacketOnSocket(probeSock, loopbackAddr, PacketType::ChannelProbe, 0, 0, &probe, sizeof(probe));
+
+        bcastAddr.sin_port = htons(hostPort);
+        SendPacketOnSocket(probeSock, bcastAddr, PacketType::ChannelProbe, 0, 0, &probe, sizeof(probe));
+
+        if (sendUnicastChannel) {
+            sockaddr_in unicast = targetAddr;
+            unicast.sin_port = htons(hostPort);
+            SendPacketOnSocket(probeSock, unicast, PacketType::ChannelProbe, 0, 0, &probe, sizeof(probe));
+        }
+    }
+}
+
+void RefreshChannelAvailabilityAndPrune() {
+    const auto now = Clock::now();
+    std::array<bool, kChannelCount> needPortCheck{};
+    uint8_t ownHostCh = 0xFF;
+
+    // Check if lockstep host is running even if StartDiscovery was called with hosting=false
+    uint16_t activeLockstepHostPort = 0;
+    uint8_t activeLockstepMaxPlayers = 2;
+    std::string activeLockstepRoomName;
+    if (static_cast<Role>(g_role.load(std::memory_order_relaxed)) == Role::Host && SocketValid()) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        activeLockstepHostPort = g_config.local_port;
+        activeLockstepMaxPlayers = g_config.player_count;
+        activeLockstepRoomName = g_config.room_name;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        EnsureChannelStatusesInitLocked();
+
+        for (auto it = g_discoveredRooms.begin(); it != g_discoveredRooms.end();) {
+            if ((now - it->second.lastSeen) > kDiscoveredRoomTtl) {
+                it = g_discoveredRooms.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        if (g_discoveryHosting && g_discoveryChannelIndex < kChannelCount) {
+            ownHostCh = g_discoveryChannelIndex;
+        } else if (activeLockstepHostPort != 0) {
+            ownHostCh = InferChannelIndex(activeLockstepHostPort);
+        }
+
+        for (uint32_t ch = 0; ch < kChannelCount; ++ch) {
+            if (ch == ownHostCh) {
+                ChannelStatus& cs = g_channelStatuses[ch];
+                cs.channel_index = static_cast<uint8_t>(ch);
+                cs.host_port = ChannelHostPort(ch);
+                cs.client_port = ChannelClientPort(ch);
+                RoomState localState = g_discoveryHosting ? g_discoveryRoomState
+                                                          : (g_connected.load(std::memory_order_relaxed)
+                                                                 ? RoomState::InMatch
+                                                                 : RoomState::Waiting);
+                if (localState == RoomState::Free) {
+                    localState = g_connected.load(std::memory_order_relaxed) ? RoomState::InMatch : RoomState::Waiting;
+                }
+                cs.state = localState;
+                cs.ping_ms = 0;
+                cs.current_players = g_discoveryHosting
+                                         ? (g_discoveryCurrentPlayers > 0 ? g_discoveryCurrentPlayers : 1u)
+                                         : (g_connected.load(std::memory_order_relaxed)
+                                                ? g_playerCount.load(std::memory_order_relaxed)
+                                                : 1u);
+                cs.max_players = g_discoveryHosting ? g_discoveryMaxPlayers : activeLockstepMaxPlayers;
+                cs.platform = LocalPlatformKind();
+                cs.host_ip = "127.0.0.1";
+                cs.room_name = g_discoveryHosting
+                                   ? g_discoveryRoomName
+                                   : (activeLockstepRoomName.empty() ? "WSR Room" : activeLockstepRoomName);
+                cs.session_id = LocalSessionId();
+                cs.compatible = true;
+                cs.probed = true;
+                needPortCheck[ch] = false;
+            } else if (g_channelHasRemote[ch] && (now - g_channelLastRemoteSeen[ch]) <= kChannelRemoteTtl) {
+                needPortCheck[ch] = false;
+            } else {
+                g_channelHasRemote[ch] = false;
+                needPortCheck[ch] = true;
+            }
+        }
+    }
+
+    std::array<bool, kChannelCount> portFree{};
+    for (uint32_t ch = 0; ch < kChannelCount; ++ch) {
+        if (needPortCheck[ch]) {
+            portFree[ch] = IsLocalUdpPortFree(ChannelHostPort(ch));
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        for (uint32_t ch = 0; ch < kChannelCount; ++ch) {
+            if (!needPortCheck[ch] || g_channelHasRemote[ch] || ch == ownHostCh) {
+                continue;
+            }
+            ChannelStatus& cs = g_channelStatuses[ch];
+            cs.channel_index = static_cast<uint8_t>(ch);
+            cs.host_port = ChannelHostPort(ch);
+            cs.client_port = ChannelClientPort(ch);
+            cs.state = portFree[ch] ? RoomState::Free : RoomState::LocalPortBusy;
+            cs.ping_ms = 0;
+            cs.current_players = 0;
+            cs.max_players = 2;
+            cs.platform = LocalPlatformKind();
+            cs.host_ip.clear();
+            cs.room_name.clear();
+            cs.session_id = 0;
+            cs.compatible = true;
+            cs.probed = true;
+        }
+    }
+}
+
+void DiscoveryWorkerLoop(SocketHandle probeSock, SocketHandle listenSock) {
+    auto lastProbeAt = Clock::now() - kDiscoveryProbeInterval;
+    bool pendingRefresh = false;
+    Clock::time_point refreshAt{};
+    while (!g_discoveryStop.load(std::memory_order_acquire)) {
+        const auto now = Clock::now();
+        const bool forced = g_probeNow.exchange(false, std::memory_order_acq_rel);
+        if (forced || (now - lastProbeAt) >= kDiscoveryProbeInterval) {
+            SendDiscoveryProbeSweep(probeSock);
+            lastProbeAt = Clock::now();
+            pendingRefresh = true;
+            refreshAt = lastProbeAt + kDiscoveryReplyWindow;
+        }
+        DrainDiscoverySockets(probeSock, listenSock, 25);
+        if (pendingRefresh && Clock::now() >= refreshAt) {
+            RefreshChannelAvailabilityAndPrune();
+            pendingRefresh = false;
+        }
+    }
+}
+
+bool PerformHandshakeInternal(const std::filesystem::path& nandRoot, bool waitIndefinitelyForPeer) {
+    Role role;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        role = g_config.role;
+    }
+    if (role == Role::Off) {
+        std::fprintf(stderr, "[netplay] handshake skipped (role=off, deterministic=%d)\n",
+                     g_deterministicActive.load(std::memory_order_relaxed) ? 1 : 0);
+        std::fflush(stderr);
+        SetHandshakeStatus(HandshakeStage::Ready, static_cast<int>(kSyncFileCount),
+                           static_cast<int>(kSyncFileCount), 1.0f, "Offline");
+        return true;
+    }
+    if (!g_initialized.load(std::memory_order_relaxed)) {
+        Config copy;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            copy = g_config;
+        }
+        if (!Initialize(copy)) {
+            SetHandshakeStatus(HandshakeStage::Failed, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                               "Failed to bind UDP port");
+            return false;
+        }
+    }
+    if (!SocketValid()) {
+        uint16_t localPort = 0;
+        std::string peerHost;
+        uint16_t peerPort = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            localPort = g_config.local_port;
+            peerHost = g_config.peer_host;
+            peerPort = g_config.peer_port;
+        }
+        if (!OpenSocket(localPort)) {
+            SetHandshakeStatus(HandshakeStage::Failed, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                               "Failed to bind UDP port " + std::to_string(localPort));
+            return false;
+        }
+        sockaddr_in peer{};
+        if (ResolvePeerAddress(peerHost, peerPort, peer)) {
+            std::lock_guard<std::mutex> lock(g_mutex);
+            g_peerAddr = peer;
+            g_peerKnown = true;
+        }
+    }
+    if (nandRoot.empty()) {
+        std::fprintf(stderr, "[netplay] handshake failed: empty NAND root\n");
+        SetHandshakeStatus(HandshakeStage::Failed, 0, static_cast<int>(kSyncFileCount), 0.0f,
+                           "Empty NAND root");
+        return false;
+    }
+    const std::array<SyncFile, kSyncFileCount> files = MakeSyncFiles(nandRoot);
+    const bool ok = (role == Role::Host) ? HostHandshake(files, waitIndefinitelyForPeer) : ClientHandshake(files);
+    if (ok) {
+        g_connected.store(true, std::memory_order_relaxed);
+    } else if (!HandshakeCancelled()) {
+        g_connected.store(false, std::memory_order_relaxed);
+    }
+    return ok;
 }
 
 } // namespace
 
 bool Initialize(const Config& config) {
+    CancelAsyncHandshake();
     Role role = config.role;
     uint16_t localPort = config.local_port;
     std::string peerHost;
@@ -1297,6 +2277,7 @@ bool Initialize(const Config& config) {
         localPort = g_config.local_port;
         peerHost = g_config.peer_host;
         peerPort = g_config.peer_port;
+        g_role.store(static_cast<uint8_t>(role), std::memory_order_relaxed);
         g_localIndex.store(g_config.local_player_index, std::memory_order_relaxed);
         g_playerCount.store(g_config.player_count, std::memory_order_relaxed);
         g_remoteSlot.store(static_cast<uint8_t>(DefaultRemoteSlot(g_config.local_player_index)),
@@ -1314,6 +2295,12 @@ bool Initialize(const Config& config) {
         g_lastSyncHash.store(0, std::memory_order_relaxed);
         g_desyncCount.store(0, std::memory_order_relaxed);
         g_connected.store(false, std::memory_order_relaxed);
+        g_peerLost.store(false, std::memory_order_relaxed);
+        g_stallMs.store(0, std::memory_order_relaxed);
+        g_rttMs.store(0, std::memory_order_relaxed);
+        g_lastRemotePacketUs.store(0, std::memory_order_relaxed);
+        g_lastPeerTsMs32.store(0, std::memory_order_relaxed);
+        g_lastPeerTsRecvMs32.store(0, std::memory_order_relaxed);
         for (auto& rumble : g_slotRumble) {
             rumble.store(false, std::memory_order_relaxed);
         }
@@ -1329,10 +2316,12 @@ bool Initialize(const Config& config) {
         std::memset(&g_peerAddr, 0, sizeof(g_peerAddr));
         g_peerKnown = false;
     }
+    SetHandshakeStatus(HandshakeStage::Idle, 0, static_cast<int>(kSyncFileCount), 0.0f, "");
     if (role != Role::Off) {
         if (!OpenSocket(localPort)) {
             std::fprintf(stderr, "[netplay] failed to open UDP socket on port %u\n",
                          static_cast<unsigned>(localPort));
+            g_role.store(static_cast<uint8_t>(Role::Off), std::memory_order_relaxed);
             g_initialized.store(false, std::memory_order_relaxed);
             g_netplayEnabled.store(false, std::memory_order_relaxed);
             g_deterministicActive.store(false, std::memory_order_relaxed);
@@ -1368,69 +2357,31 @@ bool Initialize(const Config& config) {
 }
 
 void Shutdown() {
+    CancelAsyncHandshake();
+    StopDiscovery();
     CloseSocketLocked();
 #ifdef _WIN32
-    if (g_winsockStarted) {
-        ::WSACleanup();
-        g_winsockStarted = false;
+    {
+        std::lock_guard<std::mutex> lock(g_winsockMutex);
+        if (g_winsockStarted) {
+            ::WSACleanup();
+            g_winsockStarted = false;
+        }
     }
 #endif
+    g_role.store(static_cast<uint8_t>(Role::Off), std::memory_order_relaxed);
     g_initialized.store(false, std::memory_order_relaxed);
+    g_netplayEnabled.store(false, std::memory_order_relaxed);
     g_connected.store(false, std::memory_order_relaxed);
+    g_peerLost.store(false, std::memory_order_relaxed);
+    g_stallMs.store(0, std::memory_order_relaxed);
+    g_rttMs.store(0, std::memory_order_relaxed);
 }
 
 bool PerformHandshakeAndSyncNand(const std::filesystem::path& nandRoot) {
-    Role role;
-    {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        role = g_config.role;
-    }
-    if (role == Role::Off) {
-        std::fprintf(stderr, "[netplay] handshake skipped (role=off, deterministic=%d)\n",
-                     g_deterministicActive.load(std::memory_order_relaxed) ? 1 : 0);
-        std::fflush(stderr);
-        return true;
-    }
-    if (!g_initialized.load(std::memory_order_relaxed)) {
-        Config copy;
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            copy = g_config;
-        }
-        if (!Initialize(copy)) {
-            return false;
-        }
-    }
-    if (!SocketValid()) {
-        uint16_t localPort = 0;
-        std::string peerHost;
-        uint16_t peerPort = 0;
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            localPort = g_config.local_port;
-            peerHost = g_config.peer_host;
-            peerPort = g_config.peer_port;
-        }
-        if (!OpenSocket(localPort)) {
-            return false;
-        }
-        sockaddr_in peer{};
-        if (ResolvePeerAddress(peerHost, peerPort, peer)) {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            g_peerAddr = peer;
-            g_peerKnown = true;
-        }
-    }
-    if (nandRoot.empty()) {
-        std::fprintf(stderr, "[netplay] handshake failed: empty NAND root\n");
-        return false;
-    }
-    const std::array<SyncFile, kSyncFileCount> files = MakeSyncFiles(nandRoot);
-    const bool ok = (role == Role::Host) ? HostHandshake(files) : ClientHandshake(files);
-    if (ok) {
-        g_connected.store(true, std::memory_order_relaxed);
-    }
-    return ok;
+    CancelAsyncHandshake();
+    g_handshakeCancel.store(false, std::memory_order_release);
+    return PerformHandshakeInternal(nandRoot, /*waitIndefinitelyForPeer=*/false);
 }
 
 bool IsNetplayEnabled() noexcept {
@@ -1564,12 +2515,22 @@ void AdvanceDeterministicFrame() {
             const auto stallStart = Clock::now();
             auto lastRetransmit = stallStart;
             bool warned = false;
+            g_stallMs.store(0, std::memory_order_relaxed);
             while (!RemoteHasFrame(frame)) {
+                if (!SocketValid() || !g_initialized.load(std::memory_order_relaxed)) {
+                    break;
+                }
                 PollSocket();
                 if (RemoteHasFrame(frame)) {
                     break;
                 }
                 const auto now = Clock::now();
+                const uint32_t elapsedMs = static_cast<uint32_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(now - stallStart).count());
+                g_stallMs.store(elapsedMs, std::memory_order_relaxed);
+                if (elapsedMs >= kPeerLostThresholdMs) {
+                    g_peerLost.store(true, std::memory_order_relaxed);
+                }
                 if (now - lastRetransmit >= kRetransmitInterval) {
                     SendInputBundle(bundle, bundleCount, fSend);
                     lastRetransmit = now;
@@ -1582,6 +2543,7 @@ void AdvanceDeterministicFrame() {
                 }
                 WaitReadable(5);
             }
+            g_stallMs.store(0, std::memory_order_relaxed);
         }
     }
     {
@@ -1681,6 +2643,270 @@ uint64_t LastSyncHash() noexcept {
 
 uint32_t DesyncCount() noexcept {
     return g_desyncCount.load(std::memory_order_relaxed);
+}
+
+uint32_t BuildHash() noexcept {
+    constexpr std::string_view kTag = "WSR-VR-NETPLAY-V2-PARITY";
+    uint32_t hash = 2166136261u;
+    for (unsigned char c : kTag) {
+        hash ^= static_cast<uint32_t>(c);
+        hash *= 16777619u;
+    }
+    return hash == 0u ? 1u : hash;
+}
+
+PlatformKind LocalPlatformKind() noexcept {
+#if defined(__ANDROID__)
+    return PlatformKind::Quest;
+#else
+    return PlatformKind::PcVr;
+#endif
+}
+
+bool IsLocalUdpPortFree(uint16_t port) noexcept {
+    if (port == 0) {
+        return false;
+    }
+    if (!EnsureWinsock()) {
+        return false;
+    }
+    SocketHandle sock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock == kInvalidSocket) {
+        return false;
+    }
+#ifdef _WIN32
+    int exclusive = 1;
+    ::setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+    const bool free = (::bind(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    CloseRawSocket(sock);
+    return free;
+}
+
+bool StartDiscovery(bool hosting, const std::string& roomName, uint8_t channelIndex, uint16_t lockstepHostPort,
+                    uint8_t maxPlayers, uint8_t inputDelayFrames, const std::string& targetUnicastIp) {
+    StopDiscovery();
+    if (!EnsureWinsock()) {
+        return false;
+    }
+    (void)LocalSessionId();
+
+    SocketHandle probeSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (probeSock == kInvalidSocket) {
+        std::fprintf(stderr, "[netplay] discovery probe socket() failed\n");
+        return false;
+    }
+    {
+        int broadcast = 1;
+        ::setsockopt(probeSock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcast),
+                     sizeof(broadcast));
+        DisableUdpConnReset(probeSock);
+        sockaddr_in anyAddr{};
+        anyAddr.sin_family = AF_INET;
+        anyAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+        anyAddr.sin_port = htons(0);
+        if (::bind(probeSock, reinterpret_cast<sockaddr*>(&anyAddr), sizeof(anyAddr)) != 0 ||
+            !SetNonBlocking(probeSock)) {
+            std::fprintf(stderr, "[netplay] discovery ephemeral probe socket bind/nonblock failed\n");
+            CloseRawSocket(probeSock);
+            return false;
+        }
+    }
+
+    // Best-effort listener on kDiscoveryPort (non-fatal if another local window already holds it).
+    SocketHandle listenSock = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (listenSock != kInvalidSocket) {
+        int reuse = 1;
+        ::setsockopt(listenSock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#ifdef SO_REUSEPORT
+        ::setsockopt(listenSock, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+#endif
+        int broadcast = 1;
+        ::setsockopt(listenSock, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char*>(&broadcast),
+                     sizeof(broadcast));
+        DisableUdpConnReset(listenSock);
+        sockaddr_in listenAddr{};
+        listenAddr.sin_family = AF_INET;
+        listenAddr.sin_addr.s_addr = htonl(INADDR_ANY);
+        listenAddr.sin_port = htons(kDiscoveryPort);
+        if (::bind(listenSock, reinterpret_cast<sockaddr*>(&listenAddr), sizeof(listenAddr)) != 0 ||
+            !SetNonBlocking(listenSock)) {
+            CloseRawSocket(listenSock);
+        }
+    }
+
+    sockaddr_in targetAddr{};
+    const bool targetValid = ResolveTargetIp(targetUnicastIp, targetAddr);
+
+    {
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        EnsureChannelStatusesInitLocked();
+        g_discoveryProbeSock = probeSock;
+        g_discoveryListenSock = listenSock;
+        g_discoveryHosting = hosting;
+        g_discoveryRoomName = roomName.empty() ? "WSR Room" : roomName;
+        g_discoveryChannelIndex =
+            channelIndex < kChannelCount ? channelIndex : InferChannelIndex(lockstepHostPort);
+        g_discoveryHostPort = lockstepHostPort != 0 ? lockstepHostPort : kChannelBaseHostPort;
+        g_discoveryClientPort = g_discoveryChannelIndex < kChannelCount
+                                    ? ChannelClientPort(g_discoveryChannelIndex)
+                                    : static_cast<uint16_t>(g_discoveryHostPort + 1u);
+        g_discoveryMaxPlayers = std::clamp<uint8_t>(maxPlayers, 1u, static_cast<uint8_t>(kMaxPlayers));
+        g_discoveryCurrentPlayers = hosting ? 1u : 0u;
+        g_discoveryInputDelay = inputDelayFrames;
+        g_discoveryRoomState = hosting ? RoomState::Waiting : RoomState::Free;
+        g_discoveryTargetIp = targetUnicastIp;
+        g_discoveryTargetAddr = targetAddr;
+        g_discoveryTargetValid = targetValid;
+    }
+
+    g_discoveryStop.store(false, std::memory_order_release);
+    g_probeNow.store(true, std::memory_order_release);
+    g_discoveryThread = std::thread(DiscoveryWorkerLoop, probeSock, listenSock);
+    return true;
+}
+
+void UpdateDiscoveryTargetIp(const std::string& targetUnicastIp) {
+    sockaddr_in targetAddr{};
+    const bool targetValid = ResolveTargetIp(targetUnicastIp, targetAddr);
+    {
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        g_discoveryTargetIp = targetUnicastIp;
+        g_discoveryTargetAddr = targetAddr;
+        g_discoveryTargetValid = targetValid;
+    }
+    g_probeNow.store(true, std::memory_order_release);
+}
+
+void SetDiscoveryRoomState(RoomState state, uint8_t currentPlayers) {
+    {
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        g_discoveryRoomState = state;
+        g_discoveryCurrentPlayers = currentPlayers;
+    }
+    g_probeNow.store(true, std::memory_order_release);
+}
+
+void TriggerFastChannelProbeNow() {
+    g_probeNow.store(true, std::memory_order_release);
+}
+
+void StopDiscovery() {
+    g_discoveryStop.store(true, std::memory_order_release);
+    if (g_discoveryThread.joinable()) {
+        g_discoveryThread.join();
+    }
+    std::lock_guard<std::mutex> lock(g_discoveryMutex);
+    CloseRawSocket(g_discoveryProbeSock);
+    CloseRawSocket(g_discoveryListenSock);
+    g_discoveryHosting = false;
+    g_discoveryRoomState = RoomState::Free;
+    g_discoveryCurrentPlayers = 0;
+}
+
+std::vector<DiscoveredRoom> GetDiscoveredRooms() {
+    const auto now = Clock::now();
+    const uint64_t ownSession = LocalSessionId();
+    std::vector<DiscoveredRoom> rooms;
+    {
+        std::lock_guard<std::mutex> lock(g_discoveryMutex);
+        for (auto it = g_discoveredRooms.begin(); it != g_discoveredRooms.end();) {
+            if ((now - it->second.lastSeen) > kDiscoveredRoomTtl) {
+                it = g_discoveredRooms.erase(it);
+                continue;
+            }
+            if (it->second.room.session_id == 0 || it->second.room.session_id != ownSession) {
+                rooms.push_back(it->second.room);
+            }
+            ++it;
+        }
+    }
+    std::sort(rooms.begin(), rooms.end(), [](const DiscoveredRoom& a, const DiscoveredRoom& b) {
+        if (a.compatible != b.compatible) {
+            return a.compatible && !b.compatible;
+        }
+        const bool aJoinable = (a.state == RoomState::Waiting);
+        const bool bJoinable = (b.state == RoomState::Waiting);
+        if (aJoinable != bJoinable) {
+            return aJoinable && !bJoinable;
+        }
+        if (a.channel_index != b.channel_index) {
+            return a.channel_index < b.channel_index;
+        }
+        if (a.ping_ms != b.ping_ms) {
+            return a.ping_ms < b.ping_ms;
+        }
+        return a.ip < b.ip;
+    });
+    return rooms;
+}
+
+std::array<ChannelStatus, kChannelCount> GetChannelStatuses() {
+    std::lock_guard<std::mutex> lock(g_discoveryMutex);
+    EnsureChannelStatusesInitLocked();
+    return g_channelStatuses;
+}
+
+bool BeginAsyncHandshake(const std::filesystem::path& nandRoot) {
+    CancelAsyncHandshake();
+    g_handshakeCancel.store(false, std::memory_order_release);
+
+    Role role = Role::Off;
+    uint16_t localPort = 0;
+    std::string peerHost;
+    uint16_t peerPort = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        role = g_config.role;
+        localPort = g_config.local_port;
+        peerHost = g_config.peer_host;
+        peerPort = g_config.peer_port;
+    }
+    if (role == Role::Off) {
+        SetHandshakeStatus(HandshakeStage::Ready, static_cast<int>(kSyncFileCount),
+                           static_cast<int>(kSyncFileCount), 1.0f, "Offline");
+        return true;
+    }
+    const std::string initMsg =
+        (role == Role::Host) ? ("Waiting for peer on port " + std::to_string(localPort) + "...")
+                             : ("Connecting to " + peerHost + ":" + std::to_string(peerPort) + "...");
+    SetHandshakeStatus(HandshakeStage::WaitingPeer, 0, static_cast<int>(kSyncFileCount), 0.0f, initMsg);
+
+    g_handshakeThread = std::thread([nandRoot]() {
+        (void)PerformHandshakeInternal(nandRoot, /*waitIndefinitelyForPeer=*/true);
+    });
+    return true;
+}
+
+void CancelAsyncHandshake() {
+    g_handshakeCancel.store(true, std::memory_order_release);
+    if (g_handshakeThread.joinable()) {
+        g_handshakeThread.join();
+    }
+    std::lock_guard<std::mutex> lock(g_handshakeMutex);
+    if (g_handshakeStatus.stage == HandshakeStage::WaitingPeer ||
+        g_handshakeStatus.stage == HandshakeStage::SyncingFile) {
+        g_handshakeStatus.stage = HandshakeStage::Cancelled;
+        g_handshakeStatus.message = "Handshake cancelled";
+    }
+}
+
+HandshakeStatus GetHandshakeStatus() {
+    std::lock_guard<std::mutex> lock(g_handshakeMutex);
+    return g_handshakeStatus;
+}
+
+PeerStatus GetPeerStatus() noexcept {
+    PeerStatus status{};
+    status.connected = g_connected.load(std::memory_order_relaxed);
+    status.peer_lost = g_peerLost.load(std::memory_order_relaxed);
+    status.stall_ms = g_stallMs.load(std::memory_order_relaxed);
+    status.rtt_ms = g_rttMs.load(std::memory_order_relaxed);
+    return status;
 }
 
 } // namespace mkw::netplay

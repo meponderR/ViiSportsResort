@@ -150,6 +150,9 @@ struct RuntimeUserConfig {
     std::optional<uint32_t> netplayInputDelay;
     std::optional<uint32_t> netplayDesyncInterval;
     std::optional<bool> netplayDeterministic;
+    std::optional<std::string> netplayRoomName;
+    std::optional<uint32_t> netplayChannel;
+    std::optional<bool> netplayShowLobby;
     std::optional<bool> discordPresenceEnabled;
     std::optional<bool> gameUsText;
     // The application ID of the Discord application.
@@ -720,7 +723,10 @@ inline void EnsureConfigFile() {
               "# player_count = 2\n"
               "# input_delay_frames = 2\n"
               "# desync_check_interval = 30\n"
-              "# deterministic = false\n\n"
+              "# deterministic = false\n"
+              "# room_name = \"\"\n"
+              "# channel = 0\n"
+              "# show_lobby = true\n\n"
               "[paths]\n"
               "# dvd_root = \"D:\\\\WiiSportsResort\\\\DATA\"\n"
               "# nand_root = \"D:\\\\WiiNand\"\n"
@@ -1047,6 +1053,13 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
         config.netplayDesyncInterval = *value;
     }
     config.netplayDeterministic = FindConfigValue<bool>(document, "netplay", "deterministic");
+    if (auto value = FindConfigValue<std::string>(document, "netplay", "room_name"); value && !value->empty()) {
+        config.netplayRoomName = *value;
+    }
+    if (auto value = FindConfigUint(document, "netplay", "channel"); value && *value <= 9) {
+        config.netplayChannel = *value;
+    }
+    config.netplayShowLobby = FindConfigValue<bool>(document, "netplay", "show_lobby");
     config.discordPresenceEnabled = FindConfigValue<bool>(document, "discord", "enabled");
     config.gameUsText = FindConfigValue<bool>(document, "game", "us_text");
     config.discordClientId = FindConfigValue<std::string>(document, "discord", "client_id");
@@ -2070,6 +2083,20 @@ inline uint32_t NetplayInputDelay(uint32_t fallback = 2) {
 
 inline uint32_t NetplayDesyncInterval(uint32_t fallback = 30) {
     return Get().netplayDesyncInterval.value_or(fallback);
+}
+
+inline std::string NetplayRoomName(std::string fallback = "") {
+    const auto& value = Get().netplayRoomName;
+    return value && !value->empty() ? *value : std::move(fallback);
+}
+
+inline uint32_t NetplayChannel(uint32_t fallback = 0) {
+    const auto& value = Get().netplayChannel;
+    return value && *value <= 9 ? *value : fallback;
+}
+
+inline bool NetplayShowLobby(bool fallback = true) {
+    return Get().netplayShowLobby.value_or(fallback);
 }
 
 inline std::string NandRoot(std::string fallback = "") {

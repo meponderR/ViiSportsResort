@@ -1715,8 +1715,10 @@ private:
     OpenXRPointerScreen SettingsPanelScreen(const OpenXRBackendFrame& frame, const MkwVRPolicySnapshot& policy,
                                             bool immersive) const noexcept {
         OpenXRPointerScreen screen{};
+        const float quad_width =
+            frame.presentation.quad_width_meters > 0.0f ? frame.presentation.quad_width_meters : 2.4f;
         const float screen_width =
-            immersive ? policy.config.hud_width_meters : std::max(0.25f, frame.presentation.quad_width_meters);
+            immersive ? policy.config.hud_width_meters : std::max(0.25f, quad_width);
         if (!(screen_width > 0.0f) ||
             !(immersive ? RaceScreenPose(frame, policy, screen.pose) : MenuScreenPose(frame, screen.pose))) {
             return screen;
@@ -1776,12 +1778,10 @@ private:
     }
 
     // Centre of the menu quad: where UpdateVirtualScreenPose anchored it, or
-    // its head-locked fallback straight ahead of the head.
+    // its head-locked fallback straight ahead of the head (including pre-boot
+    // before the guest has published its virtual-screen policy).
     bool MenuScreenPose(const OpenXRBackendFrame& frame, XrPosef& pose) const noexcept {
-        if (frame.presentation.mode != OpenXRFrameMode::VirtualScreen) {
-            return false;
-        }
-        if (frame.presentation.quad_anchored) {
+        if (frame.presentation.mode == OpenXRFrameMode::VirtualScreen && frame.presentation.quad_anchored) {
             pose = frame.presentation.quad_pose;
             return true;
         }
@@ -1793,8 +1793,9 @@ private:
         const auto& head = xr_frame.views[0].pose.orientation;
         const Quaternion orientation = Normalize({head.x, head.y, head.z, head.w});
         const std::array<float, 3> center = CenterPosition(xr_frame);
-        const std::array<float, 3> ahead =
-            Rotate(orientation, {0.0f, 0.0f, -std::max(0.25f, frame.presentation.quad_distance_meters)});
+        const float distance = std::max(
+            0.25f, frame.presentation.quad_distance_meters > 0.0f ? frame.presentation.quad_distance_meters : 2.0f);
+        const std::array<float, 3> ahead = Rotate(orientation, {0.0f, 0.0f, -distance});
         pose.orientation = {orientation.x, orientation.y, orientation.z, orientation.w};
         pose.position = {center[0] + ahead[0], center[1] + ahead[1], center[2] + ahead[2]};
         return true;

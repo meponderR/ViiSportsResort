@@ -4,17 +4,99 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace mkw::netplay {
 
 inline constexpr uint32_t kMaxPlayers = 4u;
 inline constexpr uint32_t kProtocolMagic = 0x5753524Eu; // "WSRN"
 inline constexpr uint16_t kProtocolVersion = 1u;
+inline constexpr uint16_t kDiscoveryPort = 27887u;
+inline constexpr uint32_t kChannelCount = 10u;
+inline constexpr uint16_t kChannelBaseHostPort = 27900u; // Channel k (0..9) -> host=27900+2*k, client=27901+2*k
+
+inline constexpr uint16_t ChannelHostPort(uint32_t channelIndex) noexcept {
+    return static_cast<uint16_t>(kChannelBaseHostPort + (channelIndex % kChannelCount) * 2u);
+}
+inline constexpr uint16_t ChannelClientPort(uint32_t channelIndex) noexcept {
+    return static_cast<uint16_t>(kChannelBaseHostPort + (channelIndex % kChannelCount) * 2u + 1u);
+}
 
 enum class Role : uint8_t {
     Off = 0,
     Host = 1,
     Client = 2,
+};
+
+enum class RoomState : uint8_t {
+    Free = 0,
+    Waiting = 1,
+    InMatch = 2,
+    LocalPortBusy = 3,
+    BuildMismatch = 4,
+};
+
+enum class PlatformKind : uint8_t {
+    PcVr = 0,
+    Quest = 1,
+    Other = 2,
+};
+
+struct DiscoveredRoom {
+    std::string ip;
+    std::string name;
+    uint16_t host_port = 27900;
+    uint16_t client_port = 27901;
+    uint8_t channel_index = 0xFF; // 0..9 if preset channel, 0xFF if custom port
+    uint8_t current_players = 1;
+    uint8_t max_players = 2;
+    uint8_t input_delay_frames = 2;
+    RoomState state = RoomState::Waiting;
+    PlatformKind platform = PlatformKind::PcVr;
+    uint32_t build_hash = 0;
+    uint64_t session_id = 0;
+    uint32_t ping_ms = 0;
+    bool compatible = true;
+};
+
+struct ChannelStatus {
+    uint8_t channel_index = 0; // 0..9
+    uint16_t host_port = 27900;
+    uint16_t client_port = 27901;
+    RoomState state = RoomState::Free;
+    uint32_t ping_ms = 0;
+    uint8_t current_players = 0;
+    uint8_t max_players = 2;
+    PlatformKind platform = PlatformKind::PcVr;
+    std::string host_ip;
+    std::string room_name;
+    uint64_t session_id = 0;
+    bool compatible = true;
+    bool probed = false;
+};
+
+enum class HandshakeStage : uint8_t {
+    Idle = 0,
+    WaitingPeer = 1,
+    SyncingFile = 2,
+    Ready = 3,
+    Failed = 4,
+    Cancelled = 5,
+};
+
+struct HandshakeStatus {
+    HandshakeStage stage = HandshakeStage::Idle;
+    int file_index = 0;
+    int total_files = 3;
+    float file_progress = 0.0f;
+    std::string message;
+};
+
+struct PeerStatus {
+    bool connected = false;
+    bool peer_lost = false;
+    uint32_t stall_ms = 0;
+    uint32_t rtt_ms = 0;
 };
 
 struct Config {
@@ -29,6 +111,8 @@ struct Config {
     uint32_t desync_check_interval = 30;   // Compare MEM1+MEM2 hash every N frames (0 = disabled)
     uint64_t fixed_rtc_epoch_seconds = 1767225600ULL; // 2026-01-01 00:00:00 UTC
     std::string user_data_dir;             // Optional --user-data override for 2-process local testing
+    uint8_t channel_index = 0;
+    std::string room_name;
 };
 
 // Bit flags for NetPlayerInput::flags
@@ -155,5 +239,27 @@ bool GetLocalRumble() noexcept;
 // Diagnostics
 uint64_t LastSyncHash() noexcept;
 uint32_t DesyncCount() noexcept;
+
+// --- Discovery, 10-Channel Probe, Async Handshake & Peer Status ---
+
+uint32_t BuildHash() noexcept;
+PlatformKind LocalPlatformKind() noexcept;
+bool IsLocalUdpPortFree(uint16_t port) noexcept;
+
+bool StartDiscovery(bool hosting, const std::string& roomName, uint8_t channelIndex,
+                    uint16_t lockstepHostPort, uint8_t maxPlayers, uint8_t inputDelayFrames,
+                    const std::string& targetUnicastIp = "");
+void UpdateDiscoveryTargetIp(const std::string& targetUnicastIp);
+void SetDiscoveryRoomState(RoomState state, uint8_t currentPlayers);
+void TriggerFastChannelProbeNow();
+void StopDiscovery();
+std::vector<DiscoveredRoom> GetDiscoveredRooms();
+std::array<ChannelStatus, kChannelCount> GetChannelStatuses();
+
+bool BeginAsyncHandshake(const std::filesystem::path& nandRoot);
+void CancelAsyncHandshake();
+HandshakeStatus GetHandshakeStatus();
+
+PeerStatus GetPeerStatus() noexcept;
 
 } // namespace mkw::netplay

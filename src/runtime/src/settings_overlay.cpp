@@ -31,6 +31,7 @@
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_scancode.h>
+#include <SDL3/SDL_surface.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
 
@@ -44,15 +45,20 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -269,7 +275,170 @@ int g_netplayPlayerIndex =
 int g_netplayPlayerCount =
     static_cast<int>(RuntimeConfigFile::NetplayPlayerCount(g_netplayRole == 0 ? 1 : 2));
 int g_netplayInputDelay = static_cast<int>(RuntimeConfigFile::NetplayInputDelay(2));
+std::string DefaultNetplayRoomName() {
+    std::string configured = RuntimeConfigFile::NetplayRoomName("");
+    if (!configured.empty()) {
+        return configured;
+    }
+#if defined(_WIN32)
+    char hostBuf[64]{};
+    DWORD hostLen = static_cast<DWORD>(sizeof(hostBuf));
+    if (::GetComputerNameA(hostBuf, &hostLen) && hostLen > 0) {
+        std::string name = std::string("Cabina ") + std::string(hostBuf, hostLen);
+        if (name.size() > 28) {
+            name.resize(28);
+        }
+        return name;
+    }
+#endif
+    return mkw::netplay::LocalPlatformKind() == mkw::netplay::PlatformKind::Quest
+               ? "Cabina Quest"
+               : "Cabina PC VR";
+}
+std::string g_netplayRoomName = DefaultNetplayRoomName();
+int g_netplayChannel = static_cast<int>(
+    std::min<uint32_t>(RuntimeConfigFile::NetplayChannel(0), mkw::netplay::kChannelCount - 1u));
+bool g_netplayShowLobby = RuntimeConfigFile::NetplayShowLobby(true);
 std::string g_netplaySaveStatus;
+ImFont* g_wuhuDesktopFont = nullptr;
+ImFont* g_wuhuVrFont = nullptr;
+ImTextureID g_wuhuBgTexture = 0;
+uint32_t g_wuhuBgWidth = 0;
+uint32_t g_wuhuBgHeight = 0;
+bool g_wuhuBgLoadedAttempted = false;
+
+ImFont* TryAddWuhuFont(ImFontAtlas* atlas, float sizePixels) {
+    if (atlas == nullptr) {
+        return nullptr;
+    }
+    static constexpr std::array<const char*, 6> kCandidates = {{
+#if defined(_WIN32)
+        "C:\\Windows\\Fonts\\segoeuib.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\arialbd.ttf",
+        "C:\\Windows\\Fonts\\calibrib.ttf",
+        "C:\\Windows\\Fonts\\verdanab.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+#elif defined(__ANDROID__)
+        "/system/fonts/Roboto-Bold.ttf",
+        "/system/fonts/Roboto-Medium.ttf",
+        "/system/fonts/Roboto-Regular.ttf",
+        "/system/fonts/DroidSans-Bold.ttf",
+        "/system/fonts/DroidSans.ttf",
+        "",
+#elif defined(__APPLE__)
+        "/System/Library/Fonts/Supplemental/Arial Rounded Bold.ttf",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/System/Library/Fonts/SFNSRounded.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "",
+        "",
+#else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+        "",
+        "",
+        "",
+#endif
+    }};
+    std::error_code ec;
+    for (const char* path : kCandidates) {
+        if (path == nullptr || *path == '\0') {
+            continue;
+        }
+        if (std::filesystem::is_regular_file(path, ec)) {
+            ImFontConfig cfg;
+            cfg.OversampleH = 2;
+            cfg.OversampleV = 2;
+            if (ImFont* loaded = atlas->AddFontFromFileTTF(path, sizePixels, &cfg)) {
+                return loaded;
+            }
+        }
+    }
+    return nullptr;
+}
+
+bool SaveNetplayConfigFields(const std::string& roomName, int channel, bool showLobby,
+                             const std::string& peerHost, int localPort, int peerPort,
+                             int playerCount, int inputDelay,
+                             std::optional<int> roleOverride = std::nullopt,
+                             std::optional<int> playerIndexOverride = std::nullopt) {
+    const int clampedChannel =
+        std::clamp(channel, 0, static_cast<int>(mkw::netplay::kChannelCount) - 1);
+    const int clampedLocalPort = std::clamp(localPort, 1, 65535);
+    const int clampedPeerPort = std::clamp(peerPort, 1, 65535);
+    const int clampedPlayers = std::clamp(playerCount, 1, 4);
+    const int clampedDelay = std::clamp(inputDelay, 1, 6);
+    const std::string safeRoomName = roomName.empty() ? DefaultNetplayRoomName() : roomName;
+    const std::string safePeerHost = peerHost.empty() ? "127.0.0.1" : peerHost;
+    const bool saved = RuntimeConfigFile::EditConfigFile(
+        [&](const std::string& text) -> std::optional<std::string> {
+            std::optional<std::string> updated = text;
+            const auto set = [&updated](const char* key, const std::string& value) {
+                if (updated) {
+                    updated = RuntimeConfigFile::UpdateSettingText(*updated, "netplay", key, value);
+                }
+            };
+            if (roleOverride) {
+                const int r = std::clamp(*roleOverride, 0, 2);
+                set("role", RuntimeConfigFile::FormatString(kNetplayRoleNames[static_cast<size_t>(r)]));
+            }
+            if (playerIndexOverride) {
+                set("player_index", std::to_string(std::clamp(*playerIndexOverride, 0, 3)));
+            }
+            set("room_name", RuntimeConfigFile::FormatString(safeRoomName));
+            set("channel", std::to_string(clampedChannel));
+            set("show_lobby", showLobby ? "true" : "false");
+            set("peer_host", RuntimeConfigFile::FormatString(safePeerHost));
+            set("local_port", std::to_string(clampedLocalPort));
+            set("peer_port", std::to_string(clampedPeerPort));
+            set("player_count", std::to_string(clampedPlayers));
+            set("input_delay_frames", std::to_string(clampedDelay));
+            return updated;
+        });
+    if (saved) {
+        auto& config = RuntimeConfigFile::Mutable();
+        if (roleOverride) {
+            const int r = std::clamp(*roleOverride, 0, 2);
+            config.netplayRole = kNetplayRoleNames[static_cast<size_t>(r)];
+            g_netplayRole = r;
+        }
+        if (playerIndexOverride) {
+            const int idx = std::clamp(*playerIndexOverride, 0, 3);
+            config.netplayPlayerIndex = static_cast<uint32_t>(idx);
+            g_netplayPlayerIndex = idx;
+        }
+        config.netplayPeerHost = safePeerHost;
+        config.netplayLocalPort = static_cast<uint32_t>(clampedLocalPort);
+        config.netplayPeerPort = static_cast<uint32_t>(clampedPeerPort);
+        config.netplayPlayerCount = static_cast<uint32_t>(clampedPlayers);
+        config.netplayInputDelay = static_cast<uint32_t>(clampedDelay);
+        g_netplayRoomName = safeRoomName;
+        g_netplayChannel = clampedChannel;
+        g_netplayShowLobby = showLobby;
+        g_netplayPeerHost = safePeerHost;
+        g_netplayLocalPort = clampedLocalPort;
+        g_netplayPeerPort = clampedPeerPort;
+        g_netplayPlayerCount = clampedPlayers;
+        g_netplayInputDelay = clampedDelay;
+    }
+    return saved;
+}
+
+int DetectChannelFromPorts(uint16_t localPort, uint16_t peerPort, mkw::netplay::Role role) noexcept {
+    for (uint32_t ch = 0; ch < mkw::netplay::kChannelCount; ++ch) {
+        const uint16_t hp = mkw::netplay::ChannelHostPort(ch);
+        const uint16_t cp = mkw::netplay::ChannelClientPort(ch);
+        if (role == mkw::netplay::Role::Host && localPort == hp) {
+            return static_cast<int>(ch);
+        }
+        if (role == mkw::netplay::Role::Client && peerPort == hp && localPort == cp) {
+            return static_cast<int>(ch);
+        }
+    }
+    return -1;
+}
 // SDL_SCANCODE_UNKNOWN means unbound, which is also what an unrecognised
 // name in the config file resolves to rather than silently picking a key.
 SDL_Scancode VrRecenterScancodeFromConfig() {
@@ -2069,13 +2238,44 @@ void DrawDiagnosticsSettings() {
 void DrawNetplaySettings() {
     ImGui::SeparatorText("Status");
     if (mkw::netplay::IsNetplayEnabled()) {
-        ImGui::Text("Role: %s", kNetplayRoleLabels[static_cast<int>(mkw::netplay::GetConfig().role)]);
-        ImGui::Text("Local player: %u of %u players", static_cast<unsigned>(mkw::netplay::LocalPlayerIndex()),
+        const auto& cfg = mkw::netplay::GetConfig();
+        const mkw::netplay::PeerStatus peer = mkw::netplay::GetPeerStatus();
+        ImGui::Text("Role: %s", kNetplayRoleLabels[static_cast<int>(cfg.role)]);
+        ImGui::Text("Local player: %u of %u players", static_cast<unsigned>(mkw::netplay::LocalPlayerIndex() + 1u),
                     static_cast<unsigned>(mkw::netplay::PlayerCount()));
+        const int activeCh = DetectChannelFromPorts(cfg.local_port, cfg.peer_port, cfg.role);
+        if (activeCh >= 0) {
+            ImGui::Text("Channel: CH %d (local :%u / peer :%u)", activeCh + 1,
+                        static_cast<unsigned>(cfg.local_port), static_cast<unsigned>(cfg.peer_port));
+        } else {
+            ImGui::Text("Ports: Custom (local :%u / peer :%u)",
+                        static_cast<unsigned>(cfg.local_port), static_cast<unsigned>(cfg.peer_port));
+        }
+        if (peer.peer_lost) {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                               "Connection: Peer desconectado (stall %u ms)", peer.stall_ms);
+        } else if (peer.connected) {
+            ImGui::TextColored(ImVec4(0.25f, 0.90f, 0.55f, 1.0f),
+                               "Connection: Conectado | Ping (RTT): %u ms", peer.rtt_ms);
+        } else {
+            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.30f, 1.0f), "Connection: Esperando peer...");
+        }
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.78f, 0.22f, 0.22f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.90f, 0.28f, 0.28f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.68f, 0.16f, 0.16f, 1.0f));
+        if (ImGui::Button("Salir de la partida")) {
+            SDL_Event quit{};
+            quit.type = SDL_EVENT_QUIT;
+            if (SDL_PushEvent(&quit)) {
+                RT_LOG(RT_TAG_RUNTIME) << "[netplay] Match exit requested from Multiplayer settings\n";
+            }
+        }
+        ImGui::PopStyleColor(3);
     } else if (mkw::netplay::IsDeterministicClockActive()) {
         ImGui::TextDisabled("Deterministic clock only: no peer session is running.");
     } else {
-        ImGui::TextDisabled("Netplay is off. Set a role below, save, and restart both peers.");
+        ImGui::TextDisabled("Netplay is off. Use the Wuhu Lobby at startup or set a role below.");
     }
     ImGui::Text("Lockstep frame: %u", mkw::netplay::CurrentFrame());
     ImGui::Text("Last sync hash: 0x%016llX", static_cast<unsigned long long>(mkw::netplay::LastSyncHash()));
@@ -2088,11 +2288,18 @@ void DrawNetplaySettings() {
     }
 
     ImGui::SeparatorText("Settings (apply on restart)");
+    ImGui::Checkbox("Show Wuhu Multiplayer Lobby on startup", &g_netplayShowLobby);
+    ImGui::SetNextItemWidth(Scaled(220.0f));
+    ImGui::InputText("Room / Station Name", g_netplayRoomName.data(), g_netplayRoomName.capacity() + 1,
+                     ImGuiInputTextFlags_CallbackResize, ExpressionResizeCallback, &g_netplayRoomName);
+    int displayChannel = g_netplayChannel + 1;
+    ImGui::SetNextItemWidth(Scaled(220.0f));
+    if (ImGui::SliderInt("Preferred Channel (1-10)", &displayChannel, 1,
+                         static_cast<int>(mkw::netplay::kChannelCount))) {
+        g_netplayChannel = displayChannel - 1;
+    }
     if (ImGui::Combo("Role", &g_netplayRole, kNetplayRoleLabels.data(),
                      static_cast<int>(kNetplayRoleLabels.size()))) {
-        // Keep the seeded ports/slot coherent with the new role until the
-        // user edits them: the host listens on 27888 as player 0, a client
-        // on 27889 as player 1, each sends to the other's port.
         if (g_netplayRole == 2) {
             g_netplayLocalPort = 27889;
             g_netplayPeerPort = 27888;
@@ -2134,49 +2341,12 @@ void DrawNetplaySettings() {
     }
 
     if (ImGui::Button("Save Netplay Config (applies on restart)")) {
-        const int role = std::clamp(g_netplayRole, 0, 2);
-        const int localPort = std::clamp(g_netplayLocalPort, 1, 65535);
-        const int peerPort = std::clamp(g_netplayPeerPort, 1, 65535);
-        const int playerIndex = std::clamp(g_netplayPlayerIndex, 0, 3);
-        const int playerCount = std::clamp(g_netplayPlayerCount, 1, 4);
-        const int inputDelay = std::clamp(g_netplayInputDelay, 1, 6);
-        const std::string peerHost = g_netplayPeerHost.empty() ? "127.0.0.1" : g_netplayPeerHost;
-        const bool saved = RuntimeConfigFile::EditConfigFile(
-            [&](const std::string& text) -> std::optional<std::string> {
-                std::optional<std::string> updated = text;
-                const auto set = [&updated](const char* key, const std::string& value) {
-                    if (updated) {
-                        updated = RuntimeConfigFile::UpdateSettingText(*updated, "netplay", key, value);
-                    }
-                };
-                set("role", RuntimeConfigFile::FormatString(kNetplayRoleNames[static_cast<size_t>(role)]));
-                set("peer_host", RuntimeConfigFile::FormatString(peerHost));
-                set("local_port", std::to_string(localPort));
-                set("peer_port", std::to_string(peerPort));
-                set("player_index", std::to_string(playerIndex));
-                set("player_count", std::to_string(playerCount));
-                set("input_delay_frames", std::to_string(inputDelay));
-                return updated;
-            });
+        const bool saved = SaveNetplayConfigFields(
+            g_netplayRoomName, g_netplayChannel, g_netplayShowLobby,
+            g_netplayPeerHost, g_netplayLocalPort, g_netplayPeerPort,
+            g_netplayPlayerCount, g_netplayInputDelay,
+            g_netplayRole, g_netplayPlayerIndex);
         if (saved) {
-            // Mirror the file into the in-memory config, exactly like the
-            // RuntimeConfigFile setters do, so the panel and any later
-            // getter agree with what the next launch will read.
-            auto& config = RuntimeConfigFile::Mutable();
-            config.netplayRole = kNetplayRoleNames[static_cast<size_t>(role)];
-            config.netplayPeerHost = peerHost;
-            config.netplayLocalPort = static_cast<uint32_t>(localPort);
-            config.netplayPeerPort = static_cast<uint32_t>(peerPort);
-            config.netplayPlayerIndex = static_cast<uint32_t>(playerIndex);
-            config.netplayPlayerCount = static_cast<uint32_t>(playerCount);
-            config.netplayInputDelay = static_cast<uint32_t>(inputDelay);
-            g_netplayRole = role;
-            g_netplayLocalPort = localPort;
-            g_netplayPeerPort = peerPort;
-            g_netplayPlayerIndex = playerIndex;
-            g_netplayPlayerCount = playerCount;
-            g_netplayInputDelay = inputDelay;
-            g_netplayPeerHost = peerHost;
             g_netplaySaveStatus = "Saved to Config.toml. Restart the game on both peers to apply.";
         } else {
             g_netplaySaveStatus = "Could not save: Config.toml did not parse or is not writable (see console.log).";
@@ -2191,6 +2361,51 @@ void DrawNetplaySettings() {
         }
         ImGui::PopTextWrapPos();
     }
+}
+
+void DrawNetplayPeerLostToast() {
+    if (!mkw::netplay::IsNetplayEnabled()) {
+        return;
+    }
+    const mkw::netplay::PeerStatus peer = mkw::netplay::GetPeerStatus();
+    if (!peer.peer_lost) {
+        return;
+    }
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float s = std::clamp(std::min(viewport->Size.x / 1280.0f, viewport->Size.y / 720.0f), 0.72f, 1.4f);
+    ImFont* font = g_wuhuDesktopFont ? g_wuhuDesktopFont : ImGui::GetFont();
+    const float fontSize = std::max(13.0f, 16.5f * s);
+    char toastText[160];
+    std::snprintf(toastText, sizeof(toastText),
+                  "Conexion perdida con el otro jugador - esperando reconexion... (F10 / Y para salir)  [%.1fs]",
+                  static_cast<double>(peer.stall_ms) / 1000.0);
+    const ImVec2 textSz = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, toastText);
+    const float padX = 20.0f * s;
+    const float padY = 10.0f * s;
+    const float dotSpace = 18.0f * s;
+    const float pillW = std::min(viewport->Size.x - 24.0f, textSz.x + padX * 2.0f + dotSpace);
+    const float pillH = textSz.y + padY * 2.0f;
+    const float topY = viewport->Pos.y + (g_topBarVisible ? ImGui::GetFrameHeight() + 14.0f : 14.0f);
+    const ImVec2 p0(viewport->Pos.x + (viewport->Size.x - pillW) * 0.5f, topY);
+    const ImVec2 p1(p0.x + pillW, p0.y + pillH);
+    const float rounding = pillH * 0.5f;
+
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(ImVec2(p0.x + 2.0f, p0.y + 4.0f), ImVec2(p1.x + 2.0f, p1.y + 4.0f),
+                      IM_COL32(10, 42, 74, 95), rounding);
+    dl->AddRectFilled(p0, p1, IM_COL32(236, 249, 255, 228), rounding);
+    dl->AddRectFilled(ImVec2(p0.x + 2.0f, p0.y + 2.0f), ImVec2(p1.x - 2.0f, p0.y + pillH * 0.48f),
+                      IM_COL32(255, 255, 255, 115), rounding * 0.85f, ImDrawFlags_RoundCornersTop);
+    dl->AddRect(p0, p1, IM_COL32(255, 255, 255, 240), rounding, 0, 2.5f);
+    dl->AddRect(ImVec2(p0.x + 2.0f, p0.y + 2.0f), ImVec2(p1.x - 2.0f, p1.y - 2.0f),
+                IM_COL32(232, 75, 75, 210), rounding - 2.0f, 0, 1.5f);
+
+    const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(ImGui::GetTime()) * 6.0f);
+    const ImVec2 dotCenter(p0.x + padX + 4.0f * s, (p0.y + p1.y) * 0.5f);
+    dl->AddCircleFilled(dotCenter, 7.5f * s, IM_COL32(232, 75, 75, static_cast<int>(80 + 90 * pulse)));
+    dl->AddCircleFilled(dotCenter, 4.5f * s, IM_COL32(232, 75, 75, 255));
+    dl->AddText(font, fontSize, ImVec2(dotCenter.x + 12.0f * s, p0.y + (pillH - textSz.y) * 0.5f),
+                IM_COL32(30, 58, 84, 255), toastText);
 }
 
 void DrawFpsOverlay() {
@@ -2610,6 +2825,7 @@ ImGuiContext* CreateVrSettingsPanelContext() {
     ImFontConfig font;
     font.SizePixels = 13.0f * mkw::vr::kSettingsPanelUiScale;
     io.Fonts->AddFontDefault(&font);
+    g_wuhuVrFont = TryAddWuhuFont(io.Fonts, 36.0f);
     unsigned char* pixels = nullptr;
     int width = 0;
     int height = 0;
@@ -2782,9 +2998,1852 @@ void ApplyInputBlockState() {
     PADBlockInput(blocked);
     InputBindings::SetInputBlocked(blocked);
 }
+
+// ============================================================================
+// Native Wuhu Island Glossy VR & Desktop Pre-Boot Multiplayer Lobby
+// ============================================================================
+namespace wuhu_lobby {
+
+// Palette from docs/wsr_native_ui_spec.json (2009 Frutiger-Aero Wuhu Island)
+constexpr ImU32 kSkyZenith = IM_COL32(11, 102, 212, 255);        // #0B66D4
+constexpr ImU32 kSkyMid = IM_COL32(53, 167, 255, 255);           // #35A7FF
+constexpr ImU32 kSkyHorizon = IM_COL32(158, 232, 255, 255);      // #9EE8FF
+constexpr ImU32 kOceanAqua = IM_COL32(30, 200, 232, 255);        // #1EC8E8
+constexpr ImU32 kResortBlue = IM_COL32(0, 136, 214, 255);        // #0088D6
+constexpr ImU32 kWhite = IM_COL32(255, 255, 255, 255);           // #FFFFFF
+constexpr ImU32 kCardInnerTint = IM_COL32(234, 248, 255, 245);   // #EAF8FF
+constexpr ImU32 kAquaRim = IM_COL32(94, 205, 245, 255);          // #5ECDF5
+constexpr ImU32 kShadowBlue = IM_COL32(26, 109, 168, 255);       // #1A6DA8
+constexpr ImU32 kPillTop = IM_COL32(248, 254, 255, 255);         // #F8FEFF
+constexpr ImU32 kPillMid = IM_COL32(216, 244, 255, 255);         // #D8F4FF
+constexpr ImU32 kPillBot = IM_COL32(157, 224, 250, 255);         // #9DE0FA
+constexpr ImU32 kHeroTop = IM_COL32(72, 198, 255, 255);          // bright aqua top
+constexpr ImU32 kHeroMid = IM_COL32(34, 168, 248, 255);          // #32B5FF feel
+constexpr ImU32 kHeroBot = IM_COL32(10, 134, 220, 255);          // #0A86DC
+constexpr ImU32 kTextHeaderCyan = IM_COL32(21, 153, 216, 255);   // #1599D8
+constexpr ImU32 kTextNavy = IM_COL32(30, 58, 84, 255);           // #1E3A54
+constexpr ImU32 kTextSlate = IM_COL32(91, 120, 144, 255);        // #5B7890
+constexpr ImU32 kSelectedOrange = IM_COL32(255, 155, 26, 255);   // #FF9B1A
+constexpr ImU32 kEmerald = IM_COL32(36, 201, 122, 255);          // #24C97A
+constexpr ImU32 kAmber = IM_COL32(245, 166, 35, 255);            // #F5A623
+constexpr ImU32 kCoral = IM_COL32(232, 75, 75, 255);             // #E84B4B
+constexpr ImU32 kFrostedGlassBg = IM_COL32(235, 249, 255, 222);  // rgba(235,249,255,0.87)
+
+enum class PillStyle {
+    AquaWhite,
+    HeroBlue,
+    Emerald,
+    Coral,
+    Muted,
+};
+
+enum class MedallionIcon {
+    None,
+    Solo,
+    Host,
+    Network,
+    Refresh,
+    Gear,
+    Exit,
+    Join,
+    Cancel,
+    Ping,
+};
+
+enum class LobbyAction {
+    None,
+    Solo,
+    Host,
+    JoinRoom,
+    JoinDirectIp,
+    CancelHandshake,
+    Quit,
+};
+
+struct LobbyState {
+    std::string roomName;
+    std::string remoteIp;
+    int selectedChannel = 0; // 0..9
+    bool useCustomPorts = false;
+    int customLocalPort = 27888;
+    int customPeerPort = 27889;
+    int playerCount = 2;
+    int inputDelay = 2;
+    bool showLobby = true;
+    uint32_t desyncInterval = 30;
+    std::string userDataDir;
+
+    bool configModalOpen = false;
+    bool inHandshake = false;
+    bool hostingHandshake = false;
+    std::string connectingTitle;
+    std::string connectingDetail;
+    std::string errorBanner;
+    std::string modalFeedback;
+    bool modalFeedbackError = false;
+    double lastProbeClickTime = -10.0;
+
+    mkw::netplay::Config activeConfig{};
+    LobbyAction pendingAction = LobbyAction::None;
+    mkw::netplay::DiscoveredRoom joinTarget{};
+};
+
+void EnsureBackdropTextureLoaded() {
+    if (g_wuhuBgLoadedAttempted) {
+        return;
+    }
+    g_wuhuBgLoadedAttempted = true;
+
+    std::vector<std::filesystem::path> candidates;
+    if (const auto exeDir = RuntimeConfigFile::ExecutableDirectory()) {
+        candidates.push_back(*exeDir / "wuhu_lobby_bg.bmp");
+    }
+    candidates.push_back(RuntimeConfigFile::ApplicationDataDirectory() / "wuhu_lobby_bg.bmp");
+    candidates.push_back(std::filesystem::path("wuhu_lobby_bg.bmp"));
+
+    std::error_code ec;
+    for (const auto& candidate : candidates) {
+        if (!std::filesystem::is_regular_file(candidate, ec)) {
+            continue;
+        }
+        const std::string utf8 = RuntimeConfigFile::PathToUtf8(candidate);
+        SDL_Surface* raw = SDL_LoadBMP(utf8.c_str());
+        if (raw == nullptr) {
+            RT_LOG(RT_TAG_RUNTIME) << "[lobby] SDL_LoadBMP failed for " << utf8 << ": " << SDL_GetError() << std::endl;
+            continue;
+        }
+        SDL_Surface* rgba = SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32);
+        SDL_DestroySurface(raw);
+        if (rgba == nullptr) {
+            RT_LOG(RT_TAG_RUNTIME) << "[lobby] SDL_ConvertSurface(RGBA32) failed: " << SDL_GetError() << std::endl;
+            continue;
+        }
+        const uint32_t w = static_cast<uint32_t>(rgba->w);
+        const uint32_t h = static_cast<uint32_t>(rgba->h);
+        if (w > 0 && h > 0 && rgba->pixels != nullptr) {
+            const uint32_t rowBytes = w * 4u;
+            if (static_cast<uint32_t>(rgba->pitch) == rowBytes) {
+                g_wuhuBgTexture = aurora_imgui_add_texture(w, h, rgba->pixels);
+            } else {
+                std::vector<uint8_t> packed(static_cast<size_t>(rowBytes) * static_cast<size_t>(h));
+                const auto* src = static_cast<const uint8_t*>(rgba->pixels);
+                for (uint32_t y = 0; y < h; ++y) {
+                    std::memcpy(packed.data() + static_cast<size_t>(y) * rowBytes,
+                                src + static_cast<size_t>(y) * static_cast<size_t>(rgba->pitch), rowBytes);
+                }
+                g_wuhuBgTexture = aurora_imgui_add_texture(w, h, packed.data());
+            }
+            g_wuhuBgWidth = w;
+            g_wuhuBgHeight = h;
+            RT_LOG(RT_TAG_RUNTIME) << "[lobby] Loaded Wuhu backdrop " << utf8 << " (" << w << "x" << h << ")"
+                                   << std::endl;
+        }
+        SDL_DestroySurface(rgba);
+        if (g_wuhuBgTexture != 0) {
+            return;
+        }
+    }
+    RT_LOG(RT_TAG_RUNTIME) << "[lobby] wuhu_lobby_bg.bmp not found; using Wuhu tropical sky gradient fallback"
+                           << std::endl;
+}
+
+void AddRoundedRectGradientV(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding,
+                             ImU32 colTop, ImU32 colMid, ImU32 colBot,
+                             ImDrawFlags flags = ImDrawFlags_RoundCornersAll) {
+    if (p1.x <= p0.x || p1.y <= p0.y) {
+        return;
+    }
+    const int vtxStart = dl->VtxBuffer.Size;
+    dl->AddRectFilled(p0, p1, IM_COL32_WHITE, rounding, flags);
+    const int vtxEnd = dl->VtxBuffer.Size;
+    const float h = std::max(1.0f, p1.y - p0.y);
+    const ImVec4 c0 = ImGui::ColorConvertU32ToFloat4(colTop);
+    const ImVec4 c1 = ImGui::ColorConvertU32ToFloat4(colMid);
+    const ImVec4 c2 = ImGui::ColorConvertU32ToFloat4(colBot);
+    for (int i = vtxStart; i < vtxEnd; ++i) {
+        const float t = std::clamp((dl->VtxBuffer[i].pos.y - p0.y) / h, 0.0f, 1.0f);
+        ImVec4 c;
+        if (t < 0.5f) {
+            const float u = t * 2.0f;
+            c = ImVec4(c0.x + (c1.x - c0.x) * u, c0.y + (c1.y - c0.y) * u,
+                       c0.z + (c1.z - c0.z) * u, c0.w + (c1.w - c0.w) * u);
+        } else {
+            const float u = (t - 0.5f) * 2.0f;
+            c = ImVec4(c1.x + (c2.x - c1.x) * u, c1.y + (c2.y - c1.y) * u,
+                       c1.z + (c2.z - c1.z) * u, c1.w + (c2.w - c1.w) * u);
+        }
+        dl->VtxBuffer[i].col = ImGui::ColorConvertFloat4ToU32(c);
+    }
+}
+
+void AddSoftDropShadow(ImDrawList* dl, ImVec2 p0, ImVec2 p1, float rounding, float s) {
+    dl->AddRectFilled(ImVec2(p0.x - 1.0f * s, p0.y + 4.0f * s),
+                      ImVec2(p1.x + 2.0f * s, p1.y + 7.0f * s),
+                      IM_COL32(12, 74, 130, 38), rounding + 2.0f * s);
+    dl->AddRectFilled(ImVec2(p0.x, p0.y + 2.0f * s),
+                      ImVec2(p1.x + 1.0f * s, p1.y + 4.0f * s),
+                      IM_COL32(12, 74, 130, 48), rounding + 1.0f * s);
+}
+
+void DrawBackdrop(ImDrawList* dl, ImVec2 vpPos, ImVec2 vpSize, double timeSec) {
+    const ImVec2 vpEnd(vpPos.x + vpSize.x, vpPos.y + vpSize.y);
+    if (g_wuhuBgTexture != 0 && g_wuhuBgWidth > 0 && g_wuhuBgHeight > 0) {
+        const float imgAspect = static_cast<float>(g_wuhuBgWidth) / static_cast<float>(g_wuhuBgHeight);
+        const float vpAspect = vpSize.x / std::max(1.0f, vpSize.y);
+        ImVec2 uv0(0.0f, 0.0f);
+        ImVec2 uv1(1.0f, 1.0f);
+        if (vpAspect > imgAspect) {
+            const float keepV = imgAspect / vpAspect;
+            uv0.y = (1.0f - keepV) * 0.5f;
+            uv1.y = 1.0f - uv0.y;
+        } else {
+            const float keepU = vpAspect / imgAspect;
+            uv0.x = (1.0f - keepU) * 0.5f;
+            uv1.x = 1.0f - uv0.x;
+        }
+        dl->AddImage(g_wuhuBgTexture, vpPos, vpEnd, uv0, uv1, IM_COL32(255, 255, 255, 255));
+        // Subtle tropical sunlight veil so the floating glass panel reads cleanly
+        dl->AddRectFilledMultiColor(vpPos, vpEnd,
+                                    IM_COL32(11, 102, 212, 34), IM_COL32(11, 102, 212, 34),
+                                    IM_COL32(220, 249, 255, 42), IM_COL32(220, 249, 255, 42));
+        return;
+    }
+
+    // Lush Wuhu Island sky-to-ocean gradient fallback
+    const float horizonY = vpPos.y + vpSize.y * 0.62f;
+    dl->AddRectFilledMultiColor(vpPos, ImVec2(vpEnd.x, horizonY),
+                                kSkyZenith, kSkyZenith, kSkyHorizon, kSkyHorizon);
+    dl->AddRectFilledMultiColor(ImVec2(vpPos.x, horizonY), vpEnd,
+                                kOceanAqua, kOceanAqua, IM_COL32(12, 118, 186, 255), IM_COL32(12, 118, 186, 255));
+    // Soft drifting tropical clouds
+    const float drift = static_cast<float>(std::fmod(timeSec * 12.0, static_cast<double>(vpSize.x + 260.0f)));
+    for (int i = 0; i < 4; ++i) {
+        const float cx = vpPos.x + std::fmod(drift + static_cast<float>(i) * vpSize.x * 0.28f, vpSize.x + 240.0f) - 120.0f;
+        const float cy = vpPos.y + vpSize.y * (0.14f + 0.08f * static_cast<float>(i % 2));
+        dl->AddCircleFilled(ImVec2(cx, cy), vpSize.y * 0.075f, IM_COL32(255, 255, 255, 58), 24);
+        dl->AddCircleFilled(ImVec2(cx + vpSize.y * 0.07f, cy + vpSize.y * 0.015f), vpSize.y * 0.055f,
+                            IM_COL32(255, 255, 255, 48), 24);
+    }
+    dl->AddRectFilledMultiColor(ImVec2(vpPos.x, horizonY - 22.0f), ImVec2(vpEnd.x, horizonY + 18.0f),
+                                IM_COL32(255, 255, 255, 0), IM_COL32(255, 255, 255, 0),
+                                IM_COL32(221, 249, 255, 110), IM_COL32(221, 249, 255, 110));
+}
+
+void DrawOutlinedTitle(ImDrawList* dl, ImFont* font, float fontSize, ImVec2 pos,
+                       ImU32 fillCol, ImU32 outlineCol, ImU32 shadowCol, const char* text, float strokePx) {
+    dl->AddText(font, fontSize, ImVec2(pos.x, pos.y + strokePx * 1.4f), shadowCol, text);
+    const float d = std::max(1.0f, strokePx);
+    static constexpr std::array<ImVec2, 8> kOffsets = {{
+        {-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f},
+        {-0.7f, -0.7f}, {0.7f, -0.7f}, {-0.7f, 0.7f}, {0.7f, 0.7f},
+    }};
+    for (const ImVec2& o : kOffsets) {
+        dl->AddText(font, fontSize, ImVec2(pos.x + o.x * d, pos.y + o.y * d), outlineCol, text);
+    }
+    dl->AddText(font, fontSize, pos, fillCol, text);
+}
+
+void DrawMedallionIcon(ImDrawList* dl, ImVec2 c, float r, MedallionIcon icon, ImU32 fg, float s) {
+    const float lw = std::max(1.5f, 2.2f * s);
+    switch (icon) {
+    case MedallionIcon::None:
+        break;
+    case MedallionIcon::Solo: {
+        // Stylized Mii silhouette
+        dl->AddCircleFilled(ImVec2(c.x, c.y - r * 0.24f), r * 0.28f, fg, 20);
+        dl->AddRectFilled(ImVec2(c.x - r * 0.44f, c.y + r * 0.12f),
+                          ImVec2(c.x + r * 0.44f, c.y + r * 0.56f), fg, r * 0.26f,
+                          ImDrawFlags_RoundCornersTop);
+        break;
+    }
+    case MedallionIcon::Host: {
+        // VR headset visor + crisp '+' badge
+        dl->AddRectFilled(ImVec2(c.x - r * 0.50f, c.y - r * 0.28f),
+                          ImVec2(c.x + r * 0.34f, c.y + r * 0.28f), fg, r * 0.18f);
+        dl->AddRectFilled(ImVec2(c.x - r * 0.36f, c.y - r * 0.13f),
+                          ImVec2(c.x + r * 0.20f, c.y + r * 0.13f), IM_COL32(230, 248, 255, 220), r * 0.08f);
+        const ImVec2 plusC(c.x + r * 0.38f, c.y - r * 0.32f);
+        const float pr = r * 0.22f;
+        dl->AddLine(ImVec2(plusC.x - pr, plusC.y), ImVec2(plusC.x + pr, plusC.y), fg, lw * 1.15f);
+        dl->AddLine(ImVec2(plusC.x, plusC.y - pr), ImVec2(plusC.x, plusC.y + pr), fg, lw * 1.15f);
+        break;
+    }
+    case MedallionIcon::Network: {
+        // Globe with equator and meridians
+        const float gr = r * 0.52f;
+        dl->AddCircle(c, gr, fg, 24, lw);
+        dl->AddLine(ImVec2(c.x - gr, c.y), ImVec2(c.x + gr, c.y), fg, lw * 0.85f);
+        dl->AddLine(ImVec2(c.x, c.y - gr), ImVec2(c.x, c.y + gr), fg, lw * 0.85f);
+        dl->AddEllipse(c, ImVec2(gr * 0.52f, gr), fg, 0.0f, 20, lw * 0.8f);
+        break;
+    }
+    case MedallionIcon::Refresh: {
+        const float ar = r * 0.48f;
+        dl->PathArcTo(c, ar, -2.5f, 0.35f, 14);
+        dl->PathStroke(fg, 0, lw);
+        dl->PathArcTo(c, ar, 0.65f, 3.45f, 14);
+        dl->PathStroke(fg, 0, lw);
+        const ImVec2 tip1(c.x + ar * std::cos(0.35f), c.y + ar * std::sin(0.35f));
+        dl->AddTriangleFilled(ImVec2(tip1.x + r * 0.16f, tip1.y - r * 0.08f),
+                              ImVec2(tip1.x - r * 0.16f, tip1.y - r * 0.08f),
+                              ImVec2(tip1.x + r * 0.02f, tip1.y + r * 0.18f), fg);
+        break;
+    }
+    case MedallionIcon::Gear: {
+        const float gr = r * 0.36f;
+        dl->AddCircle(c, gr, fg, 18, lw * 1.15f);
+        for (int i = 0; i < 6; ++i) {
+            const float a = static_cast<float>(i) * 1.0471975f;
+            dl->AddLine(ImVec2(c.x + std::cos(a) * gr * 0.95f, c.y + std::sin(a) * gr * 0.95f),
+                        ImVec2(c.x + std::cos(a) * r * 0.58f, c.y + std::sin(a) * r * 0.58f), fg, lw * 1.1f);
+        }
+        break;
+    }
+    case MedallionIcon::Exit: {
+        const float e = r * 0.34f;
+        dl->AddLine(ImVec2(c.x - e, c.y - e), ImVec2(c.x + e, c.y + e), fg, lw * 1.2f);
+        dl->AddLine(ImVec2(c.x + e, c.y - e), ImVec2(c.x - e, c.y + e), fg, lw * 1.2f);
+        break;
+    }
+    case MedallionIcon::Join: {
+        const float t = r * 0.40f;
+        dl->AddTriangleFilled(ImVec2(c.x - t * 0.65f, c.y - t * 0.85f),
+                              ImVec2(c.x - t * 0.65f, c.y + t * 0.85f),
+                              ImVec2(c.x + t * 0.95f, c.y), fg);
+        break;
+    }
+    case MedallionIcon::Cancel: {
+        const float e = r * 0.36f;
+        dl->AddLine(ImVec2(c.x - e, c.y - e), ImVec2(c.x + e, c.y + e), fg, lw * 1.25f);
+        dl->AddLine(ImVec2(c.x + e, c.y - e), ImVec2(c.x - e, c.y + e), fg, lw * 1.25f);
+        break;
+    }
+    case MedallionIcon::Ping: {
+        dl->AddCircleFilled(c, r * 0.18f, fg, 12);
+        dl->AddCircle(c, r * 0.36f, fg, 16, lw * 0.85f);
+        dl->AddCircle(c, r * 0.56f, fg, 18, lw * 0.7f);
+        break;
+    }
+    }
+}
+
+bool DrawWuhuGlossPill(ImDrawList* dl, ImFont* font, const char* id, ImVec2 pos, ImVec2 size,
+                       const char* title, const char* subtitle, MedallionIcon icon,
+                       PillStyle style, bool selected, bool disabled, bool blockInput, float s) {
+    bool clicked = false;
+    bool hovered = false;
+    bool held = false;
+    if (!disabled && !blockInput) {
+        ImGui::SetCursorScreenPos(pos);
+        clicked = ImGui::InvisibleButton(id, size);
+        hovered = ImGui::IsItemHovered();
+        held = ImGui::IsItemActive();
+    }
+
+    const float liftY = (hovered && !held && !disabled) ? -2.0f * s : (held ? 1.0f * s : 0.0f);
+    const ImVec2 p0(pos.x, pos.y + liftY);
+    const ImVec2 p1(pos.x + size.x, pos.y + size.y + liftY);
+    const float h = size.y;
+    const float rounding = h * 0.5f;
+
+    ImU32 topCol = kPillTop;
+    ImU32 midCol = kPillMid;
+    ImU32 botCol = kPillBot;
+    ImU32 titleCol = kTextNavy;
+    ImU32 subCol = kTextSlate;
+    ImU32 rimCol = kWhite;
+    ImU32 bevelCol = kAquaRim;
+    ImU32 medallionBg = IM_COL32(255, 255, 255, 235);
+    ImU32 medallionFg = kResortBlue;
+
+    switch (style) {
+    case PillStyle::AquaWhite:
+        break;
+    case PillStyle::HeroBlue:
+        topCol = kHeroTop;
+        midCol = kHeroMid;
+        botCol = kHeroBot;
+        titleCol = kWhite;
+        subCol = IM_COL32(226, 248, 255, 245);
+        bevelCol = IM_COL32(14, 114, 198, 235);
+        medallionBg = IM_COL32(255, 255, 255, 240);
+        medallionFg = kResortBlue;
+        break;
+    case PillStyle::Emerald:
+        topCol = IM_COL32(94, 235, 166, 255);
+        midCol = IM_COL32(42, 206, 128, 255);
+        botCol = IM_COL32(22, 166, 98, 255);
+        titleCol = kWhite;
+        subCol = IM_COL32(232, 255, 244, 245);
+        bevelCol = IM_COL32(18, 134, 80, 235);
+        medallionBg = IM_COL32(255, 255, 255, 235);
+        medallionFg = IM_COL32(20, 152, 90, 255);
+        break;
+    case PillStyle::Coral:
+        topCol = IM_COL32(255, 128, 128, 255);
+        midCol = IM_COL32(238, 84, 84, 255);
+        botCol = IM_COL32(202, 48, 48, 255);
+        titleCol = kWhite;
+        subCol = IM_COL32(255, 236, 236, 245);
+        bevelCol = IM_COL32(168, 36, 36, 235);
+        medallionBg = IM_COL32(255, 255, 255, 235);
+        medallionFg = kCoral;
+        break;
+    case PillStyle::Muted:
+        topCol = IM_COL32(232, 240, 246, 225);
+        midCol = IM_COL32(210, 224, 234, 225);
+        botCol = IM_COL32(188, 206, 218, 225);
+        titleCol = IM_COL32(118, 138, 154, 230);
+        subCol = IM_COL32(132, 150, 164, 220);
+        rimCol = IM_COL32(255, 255, 255, 195);
+        bevelCol = IM_COL32(166, 186, 200, 200);
+        medallionBg = IM_COL32(244, 248, 252, 200);
+        medallionFg = IM_COL32(132, 150, 164, 220);
+        break;
+    }
+
+    if (disabled) {
+        topCol = IM_COL32(232, 240, 246, 215);
+        midCol = IM_COL32(212, 224, 234, 215);
+        botCol = IM_COL32(192, 208, 220, 215);
+        titleCol = IM_COL32(124, 144, 160, 220);
+        subCol = IM_COL32(138, 156, 170, 210);
+        medallionFg = IM_COL32(138, 156, 170, 210);
+    }
+
+    AddSoftDropShadow(dl, p0, p1, rounding, s);
+
+    // Warm orange-gold Wuhu selection/hover halo
+    if ((hovered || selected) && !disabled) {
+        dl->AddRect(ImVec2(p0.x - 4.0f * s, p0.y - 4.0f * s),
+                    ImVec2(p1.x + 4.0f * s, p1.y + 4.0f * s),
+                    IM_COL32(255, 155, 26, selected ? 140 : 95), rounding + 4.0f * s, 0, 5.0f * s);
+        dl->AddRect(ImVec2(p0.x - 2.0f * s, p0.y - 2.0f * s),
+                    ImVec2(p1.x + 2.0f * s, p1.y + 2.0f * s),
+                    kSelectedOrange, rounding + 2.0f * s, 0, 2.5f * s);
+    }
+
+    // Glossy 3-stop vertical gradient body
+    AddRoundedRectGradientV(dl, p0, p1, rounding, topCol, midCol, botCol);
+
+    // Upper 46% specular glass highlight sheen
+    const float inset = std::max(2.0f, 3.0f * s);
+    const ImVec2 sheen0(p0.x + inset, p0.y + inset * 0.8f);
+    const ImVec2 sheen1(p1.x - inset, p0.y + h * 0.48f);
+    const float sheenRound = std::max(4.0f, (sheen1.y - sheen0.y) * 0.85f);
+    const int sheenTopAlpha = (style == PillStyle::AquaWhite) ? 205 : 155;
+    AddRoundedRectGradientV(dl, sheen0, sheen1, sheenRound,
+                            IM_COL32(255, 255, 255, sheenTopAlpha),
+                            IM_COL32(255, 255, 255, sheenTopAlpha / 2),
+                            IM_COL32(255, 255, 255, 18),
+                            ImDrawFlags_RoundCornersTop);
+
+    // 3px white outer rim + 1px inner aqua bevel
+    dl->AddRect(p0, p1, rimCol, rounding, 0, std::max(2.0f, 2.8f * s));
+    dl->AddRect(ImVec2(p0.x + 2.0f * s, p0.y + 2.0f * s),
+                ImVec2(p1.x - 2.0f * s, p1.y - 2.0f * s),
+                bevelCol, std::max(2.0f, rounding - 2.0f * s), 0, std::max(1.0f, 1.2f * s));
+
+    // Left circular medallion icon (optional)
+    float textLeft = p0.x + 16.0f * s;
+    const bool hasText = (title != nullptr && *title != '\0');
+    if (icon != MedallionIcon::None) {
+        const float medR = std::min(h * 0.36f, 28.0f * s);
+        const ImVec2 medC(hasText ? (p0.x + h * 0.50f) : ((p0.x + p1.x) * 0.5f), (p0.y + p1.y) * 0.5f);
+        dl->AddCircleFilled(ImVec2(medC.x, medC.y + 1.5f * s), medR + 1.0f * s, IM_COL32(12, 74, 130, 52), 28);
+        dl->AddCircleFilled(medC, medR, medallionBg, 28);
+        dl->AddCircle(medC, medR, kAquaRim, 28, std::max(1.0f, 1.5f * s));
+        DrawMedallionIcon(dl, medC, medR, icon, medallionFg, s);
+        textLeft = medC.x + medR + 12.0f * s;
+    }
+
+    if (hasText) {
+        const bool hasSub = (subtitle != nullptr && *subtitle != '\0');
+        const float titleSize = std::clamp(h * (hasSub ? 0.34f : 0.44f), 12.5f, 27.0f * s);
+        const float subSize = std::clamp(h * 0.23f, 11.0f, 17.5f * s);
+        const ImVec2 titleSz = font->CalcTextSizeA(titleSize, FLT_MAX, 0.0f, title);
+        const ImVec2 subSz = hasSub ? font->CalcTextSizeA(subSize, FLT_MAX, 0.0f, subtitle) : ImVec2(0.0f, 0.0f);
+        const float textRight = p1.x - 14.0f * s;
+        const float availW = std::max(8.0f, textRight - textLeft);
+
+        dl->PushClipRect(ImVec2(p0.x + 6.0f * s, p0.y + 2.0f), ImVec2(p1.x - 6.0f * s, p1.y - 2.0f), true);
+        if (hasSub) {
+            const float gap = 2.0f * s;
+            const float totalH = titleSz.y + gap + subSz.y;
+            const float startY = p0.y + (h - totalH) * 0.5f;
+            const float tx = (icon == MedallionIcon::None) ? (textLeft + std::max(0.0f, (availW - titleSz.x) * 0.5f)) : textLeft;
+            const float sx = (icon == MedallionIcon::None) ? (textLeft + std::max(0.0f, (availW - subSz.x) * 0.5f)) : textLeft;
+            if (style != PillStyle::AquaWhite && style != PillStyle::Muted && !disabled) {
+                dl->AddText(font, titleSize, ImVec2(tx, startY + 1.5f * s), IM_COL32(8, 52, 96, 120), title);
+            }
+            dl->AddText(font, titleSize, ImVec2(tx, startY), titleCol, title);
+            dl->AddText(font, subSize, ImVec2(sx, startY + titleSz.y + gap), subCol, subtitle);
+        } else {
+            const float tx = (icon == MedallionIcon::None)
+                                 ? (p0.x + std::max(8.0f * s, (size.x - titleSz.x) * 0.5f))
+                                 : textLeft;
+            const float ty = p0.y + (h - titleSz.y) * 0.5f;
+            if (style != PillStyle::AquaWhite && style != PillStyle::Muted && !disabled) {
+                dl->AddText(font, titleSize, ImVec2(tx, ty + 1.5f * s), IM_COL32(8, 52, 96, 120), title);
+            }
+            dl->AddText(font, titleSize, ImVec2(tx, ty), titleCol, title);
+        }
+        dl->PopClipRect();
+    }
+
+    return clicked;
+}
+
+float DrawWuhuBadge(ImDrawList* dl, ImFont* font, ImVec2 pos, const char* text,
+                    ImU32 bgTop, ImU32 bgBot, ImU32 textCol, float fontSize, float s) {
+    const ImVec2 ts = font->CalcTextSizeA(fontSize, FLT_MAX, 0.0f, text);
+    const float padX = 9.0f * s;
+    const float padY = 3.5f * s;
+    const ImVec2 p1(pos.x + ts.x + padX * 2.0f, pos.y + ts.y + padY * 2.0f);
+    const float rounding = (p1.y - pos.y) * 0.5f;
+    AddRoundedRectGradientV(dl, pos, p1, rounding, bgTop, bgTop, bgBot);
+    dl->AddRect(pos, p1, IM_COL32(255, 255, 255, 210), rounding, 0, std::max(1.0f, 1.4f * s));
+    dl->AddText(font, fontSize, ImVec2(pos.x + padX, pos.y + padY), textCol, text);
+    return p1.x - pos.x;
+}
+
+const char* PlatformLabel(mkw::netplay::PlatformKind kind) noexcept {
+    switch (kind) {
+    case mkw::netplay::PlatformKind::PcVr:
+        return "PC VR";
+    case mkw::netplay::PlatformKind::Quest:
+        return "Quest";
+    default:
+        return "Otro";
+    }
+}
+
+std::string UnicastDiscoveryTarget(const LobbyState& st) {
+    if (st.remoteIp.empty() || st.remoteIp == "127.0.0.1" || st.remoteIp == "0.0.0.0") {
+        return {};
+    }
+    return st.remoteIp;
+}
+
+void StartPassiveLobbyDiscovery(const LobbyState& st) {
+    const uint32_t ch = static_cast<uint32_t>(
+        std::clamp(st.selectedChannel, 0, static_cast<int>(mkw::netplay::kChannelCount) - 1));
+    const uint16_t port = st.useCustomPorts
+                              ? static_cast<uint16_t>(std::clamp(st.customLocalPort, 1, 65535))
+                              : mkw::netplay::ChannelHostPort(ch);
+    mkw::netplay::StartDiscovery(false, st.roomName,
+                                 st.useCustomPorts ? static_cast<uint8_t>(0xFF) : static_cast<uint8_t>(ch),
+                                 port, static_cast<uint8_t>(std::clamp(st.playerCount, 2, 4)),
+                                 static_cast<uint8_t>(std::clamp(st.inputDelay, 1, 6)),
+                                 UnicastDiscoveryTarget(st));
+    mkw::netplay::TriggerFastChannelProbeNow();
+}
+
+void DrawLobbyModalSheet(ImDrawList* dl, ImFont* font, LobbyState& st,
+                         ImVec2 panelPos, ImVec2 panelSize, float s, double nowSec) {
+    const ImVec2 panelEnd(panelPos.x + panelSize.x, panelPos.y + panelSize.y);
+    dl->AddRectFilled(panelPos, panelEnd, IM_COL32(10, 56, 102, 132), 20.0f * s);
+
+    const float modalW = std::clamp(panelSize.x * 0.72f, std::min(panelSize.x - 20.0f, 520.0f), 880.0f);
+    const float modalH = std::clamp(panelSize.y * 0.84f, std::min(panelSize.y - 20.0f, 355.0f), 740.0f);
+    const ImVec2 m0(panelPos.x + (panelSize.x - modalW) * 0.5f, panelPos.y + (panelSize.y - modalH) * 0.5f);
+    const ImVec2 m1(m0.x + modalW, m0.y + modalH);
+    const float rounding = 18.0f * s;
+
+    AddSoftDropShadow(dl, m0, m1, rounding, s * 1.3f);
+    AddRoundedRectGradientV(dl, m0, m1, rounding,
+                            IM_COL32(248, 254, 255, 250),
+                            IM_COL32(236, 250, 255, 250),
+                            IM_COL32(214, 242, 255, 250));
+    dl->AddRect(m0, m1, kWhite, rounding, 0, std::max(2.5f, 3.5f * s));
+    dl->AddRect(ImVec2(m0.x + 2.5f * s, m0.y + 2.5f * s), ImVec2(m1.x - 2.5f * s, m1.y - 2.5f * s),
+                kAquaRim, rounding - 2.0f * s, 0, 1.5f * s);
+
+    const float pad = 18.0f * s;
+    const float headerH = 38.0f * s;
+    const float titleFont = std::max(14.5f, 21.0f * s);
+    dl->AddText(font, titleFont, ImVec2(m0.x + pad, m0.y + pad * 0.85f), kResortBlue,
+                "IP / Tailscale y Configuracion de Puertos");
+    const float closeSz = 30.0f * s;
+    if (DrawWuhuGlossPill(dl, font, "##ModalCloseX",
+                          ImVec2(m1.x - pad - closeSz, m0.y + pad * 0.65f), ImVec2(closeSz, closeSz),
+                          "", nullptr, MedallionIcon::Exit, PillStyle::AquaWhite, false, false, false, s)) {
+        st.configModalOpen = false;
+        st.modalFeedback.clear();
+    }
+    dl->AddLine(ImVec2(m0.x + pad, m0.y + pad + headerH), ImVec2(m1.x - pad, m0.y + pad + headerH),
+                IM_COL32(94, 205, 245, 160), 1.5f);
+
+    // Light Wuhu theme for native ImGui inputs inside the modal
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kTextNavy));
+    ImGui::PushStyleColor(ImGuiCol_TextDisabled, ImGui::ColorConvertU32ToFloat4(kTextSlate));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(1.0f, 1.0f, 1.0f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.92f, 0.98f, 1.0f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.86f, 0.96f, 1.0f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(kAquaRim));
+    ImGui::PushStyleColor(ImGuiCol_CheckMark, ImGui::ColorConvertU32ToFloat4(kResortBlue));
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.84f, 0.95f, 1.0f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.68f, 0.90f, 1.0f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.45f, 0.80f, 0.98f, 1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f * s);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(8.0f * s, 5.0f * s));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * s, 6.0f * s));
+
+    const float footerH = 54.0f * s;
+    const float bodyTop = m0.y + pad + headerH + 8.0f * s;
+    const float bodyH = std::max(80.0f, (m1.y - footerH - pad * 0.7f) - bodyTop);
+    ImGui::SetCursorScreenPos(ImVec2(m0.x + pad, bodyTop));
+    ImGui::BeginChild("##WuhuModalBody", ImVec2(modalW - pad * 2.0f, bodyH), false,
+                      ImGuiWindowFlags_NoBackground);
+    ImDrawList* childDl = ImGui::GetWindowDrawList();
+
+    const float inputW = std::min(ImGui::GetContentRegionAvail().x * 0.62f, 360.0f * s);
+    ImGui::TextUnformatted("Nombre de Sala / Cabina");
+    ImGui::SetNextItemWidth(inputW);
+    ImGui::InputText("##LobbyRoomName", st.roomName.data(), st.roomName.capacity() + 1,
+                     ImGuiInputTextFlags_CallbackResize, ExpressionResizeCallback, &st.roomName);
+    if (st.roomName.size() > 30) {
+        st.roomName.resize(30);
+    }
+
+    ImGui::Spacing();
+    ImGui::TextUnformatted("IP Remota / Tailscale (Host)");
+    ImGui::SetNextItemWidth(inputW);
+    ImGui::InputText("##LobbyRemoteIp", st.remoteIp.data(), st.remoteIp.capacity() + 1,
+                     ImGuiInputTextFlags_CallbackResize, ExpressionResizeCallback, &st.remoteIp);
+    ImGui::SameLine();
+    const ImVec2 probePos = ImGui::GetCursorScreenPos();
+    const float probeW = std::max(96.0f, 122.0f * s);
+    const float probeH = ImGui::GetFrameHeight() + 2.0f;
+    if (DrawWuhuGlossPill(childDl, font, "##BtnTestIp", probePos, ImVec2(probeW, probeH),
+                          "Probar IP", nullptr, MedallionIcon::Ping, PillStyle::HeroBlue,
+                          false, st.remoteIp.empty(), false, s * 0.85f)) {
+        mkw::netplay::UpdateDiscoveryTargetIp(UnicastDiscoveryTarget(st));
+        mkw::netplay::TriggerFastChannelProbeNow();
+        st.lastProbeClickTime = nowSec;
+        st.modalFeedback = "Sondeando " + st.remoteIp + " en :27887 y Canales 1-10...";
+        st.modalFeedbackError = false;
+    }
+
+    ImGui::Spacing();
+    if (ImGui::Checkbox("Usar puerto personalizado (si el puerto del canal esta ocupado)", &st.useCustomPorts)) {
+        if (!st.useCustomPorts) {
+            st.customLocalPort = static_cast<int>(mkw::netplay::ChannelHostPort(static_cast<uint32_t>(st.selectedChannel)));
+            st.customPeerPort = static_cast<int>(mkw::netplay::ChannelClientPort(static_cast<uint32_t>(st.selectedChannel)));
+        }
+    }
+    if (st.useCustomPorts) {
+        ImGui::SetNextItemWidth(130.0f * s);
+        ImGui::InputInt("Puerto Local", &st.customLocalPort);
+        st.customLocalPort = std::clamp(st.customLocalPort, 1, 65535);
+        ImGui::SameLine();
+        const bool portFree = mkw::netplay::IsLocalUdpPortFree(static_cast<uint16_t>(st.customLocalPort));
+        ImGui::TextColored(portFree ? ImVec4(0.10f, 0.62f, 0.34f, 1.0f) : ImVec4(0.84f, 0.22f, 0.22f, 1.0f),
+                           portFree ? "[Libre]" : "[Ocupado]");
+        ImGui::SetNextItemWidth(130.0f * s);
+        ImGui::InputInt("Puerto Remoto (Peer)", &st.customPeerPort);
+        st.customPeerPort = std::clamp(st.customPeerPort, 1, 65535);
+    } else {
+        const uint32_t ch = static_cast<uint32_t>(st.selectedChannel);
+        ImGui::TextDisabled("Canal activo CH %u: Host :%u  |  Cliente :%u", ch + 1u,
+                            static_cast<unsigned>(mkw::netplay::ChannelHostPort(ch)),
+                            static_cast<unsigned>(mkw::netplay::ChannelClientPort(ch)));
+    }
+
+    ImGui::Spacing();
+    // Players stepper (VR-friendly tap buttons)
+    ImGui::TextUnformatted("Jugadores:");
+    ImGui::SameLine();
+    if (ImGui::Button(" - ##PlayersDec") && st.playerCount > 2) {
+        --st.playerCount;
+    }
+    ImGui::SameLine();
+    ImGui::Text(" %dP ", st.playerCount);
+    ImGui::SameLine();
+    if (ImGui::Button(" + ##PlayersInc") && st.playerCount < 4) {
+        ++st.playerCount;
+    }
+
+    ImGui::SameLine(0.0f, 22.0f * s);
+    ImGui::TextUnformatted("Input Delay:");
+    ImGui::SameLine();
+    if (ImGui::Button(" - ##DelayDec") && st.inputDelay > 1) {
+        --st.inputDelay;
+    }
+    ImGui::SameLine();
+    ImGui::Text(" %df (%s) ", st.inputDelay, st.inputDelay <= 2 ? "LAN" : "Wi-Fi/VPN");
+    ImGui::SameLine();
+    if (ImGui::Button(" + ##DelayInc") && st.inputDelay < 6) {
+        ++st.inputDelay;
+    }
+
+    ImGui::Checkbox("Mostrar este Lobby al iniciar el juego", &st.showLobby);
+
+    if (!st.modalFeedback.empty()) {
+        ImGui::Spacing();
+        ImGui::TextColored(st.modalFeedbackError ? ImVec4(0.84f, 0.22f, 0.22f, 1.0f)
+                                                 : ImVec4(0.08f, 0.52f, 0.78f, 1.0f),
+                           "%s", st.modalFeedback.c_str());
+    }
+    ImGui::EndChild();
+
+    ImGui::PopStyleVar(4);
+    ImGui::PopStyleColor(10);
+
+    // Bottom glossy action pills
+    const float btnY = m1.y - footerH + 4.0f * s;
+    const float btnH = std::max(34.0f, 40.0f * s);
+    const float gap = 10.0f * s;
+    const float availW = modalW - pad * 2.0f;
+    const float wConnect = availW * 0.36f;
+    const float wSave = availW * 0.38f;
+    const float wClose = availW - wConnect - wSave - gap * 2.0f;
+
+    if (DrawWuhuGlossPill(dl, font, "##ModalConnectIp", ImVec2(m0.x + pad, btnY), ImVec2(wConnect, btnH),
+                          "Conectar por IP", nullptr, MedallionIcon::Join, PillStyle::HeroBlue,
+                          false, st.remoteIp.empty(), false, s * 0.9f)) {
+        st.configModalOpen = false;
+        st.pendingAction = LobbyAction::JoinDirectIp;
+    }
+    if (DrawWuhuGlossPill(dl, font, "##ModalSaveCfg", ImVec2(m0.x + pad + wConnect + gap, btnY),
+                          ImVec2(wSave, btnH), "Guardar en Config.toml", nullptr, MedallionIcon::None,
+                          PillStyle::Emerald, false, false, false, s * 0.9f)) {
+        const uint32_t ch = static_cast<uint32_t>(st.selectedChannel);
+        const int saveLocal = st.useCustomPorts ? st.customLocalPort : static_cast<int>(mkw::netplay::ChannelHostPort(ch));
+        const int savePeer = st.useCustomPorts ? st.customPeerPort : static_cast<int>(mkw::netplay::ChannelClientPort(ch));
+        if (SaveNetplayConfigFields(st.roomName, st.selectedChannel, st.showLobby, st.remoteIp,
+                                    saveLocal, savePeer, st.playerCount, st.inputDelay)) {
+            st.modalFeedback = "Guardado en Config.toml.";
+            st.modalFeedbackError = false;
+        } else {
+            st.modalFeedback = "No se pudo guardar Config.toml (revisa console.log).";
+            st.modalFeedbackError = true;
+        }
+    }
+    if (DrawWuhuGlossPill(dl, font, "##ModalCloseBtn",
+                          ImVec2(m0.x + pad + wConnect + wSave + gap * 2.0f, btnY),
+                          ImVec2(wClose, btnH), "Cerrar", nullptr, MedallionIcon::None,
+                          PillStyle::AquaWhite, false, false, false, s * 0.9f)) {
+        st.configModalOpen = false;
+        st.modalFeedback.clear();
+    }
+}
+
+void DrawWuhuLobbyFrame(LobbyState& st, bool isVrPanel, double nowSec) {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const ImVec2 vpPos = viewport->Pos;
+    const ImVec2 vpSize = viewport->Size;
+    const float s = std::clamp(std::min(vpSize.x / 1280.0f, vpSize.y / 720.0f), 0.65f, 1.50f);
+    ImFont* font = isVrPanel ? (g_wuhuVrFont ? g_wuhuVrFont : ImGui::GetFont())
+                             : (g_wuhuDesktopFont ? g_wuhuDesktopFont : ImGui::GetFont());
+
+    ImGui::SetNextWindowPos(vpPos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(vpSize, ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
+    constexpr ImGuiWindowFlags kCanvasFlags =
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse;
+    if (!ImGui::Begin(isVrPanel ? "##WuhuLobbyVr" : "##WuhuLobbyDesktop", nullptr, kCanvasFlags)) {
+        ImGui::End();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(2);
+        return;
+    }
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    DrawBackdrop(dl, vpPos, vpSize, nowSec);
+
+    // Floating Frosted-Aqua Glass Main Panel
+    const float marginX = std::max(14.0f, vpSize.x * 0.032f);
+    const float marginY = std::max(12.0f, vpSize.y * 0.032f);
+    const ImVec2 panelPos(vpPos.x + marginX, vpPos.y + marginY);
+    const ImVec2 panelSize(vpSize.x - marginX * 2.0f, vpSize.y - marginY * 2.0f);
+    const ImVec2 panelEnd(panelPos.x + panelSize.x, panelPos.y + panelSize.y);
+    const float panelRounding = 22.0f * s;
+
+    AddSoftDropShadow(dl, panelPos, panelEnd, panelRounding, s * 1.4f);
+    AddRoundedRectGradientV(dl, panelPos, panelEnd, panelRounding,
+                            IM_COL32(242, 252, 255, 228),
+                            kFrostedGlassBg,
+                            IM_COL32(210, 240, 252, 224));
+    // Soft top glass sheen across main board
+    AddRoundedRectGradientV(dl, ImVec2(panelPos.x + 3.0f * s, panelPos.y + 3.0f * s),
+                            ImVec2(panelEnd.x - 3.0f * s, panelPos.y + panelSize.y * 0.16f),
+                            panelRounding - 2.0f * s,
+                            IM_COL32(255, 255, 255, 130),
+                            IM_COL32(255, 255, 255, 45),
+                            IM_COL32(255, 255, 255, 0),
+                            ImDrawFlags_RoundCornersTop);
+    dl->AddRect(panelPos, panelEnd, kWhite, panelRounding, 0, std::max(2.5f, 3.5f * s));
+    dl->AddRect(ImVec2(panelPos.x + 2.5f * s, panelPos.y + 2.5f * s),
+                ImVec2(panelEnd.x - 2.5f * s, panelEnd.y - 2.5f * s),
+                IM_COL32(94, 205, 245, 210), panelRounding - 2.0f * s, 0, 1.5f * s);
+
+    const float pad = 16.0f * s;
+    const float innerX = panelPos.x + pad;
+    const float innerW = panelSize.x - pad * 2.0f;
+    const bool blockBgInput = st.configModalOpen;
+
+    // ------------------------------------------------------------------------
+    // 1. HEADER BAR
+    // ------------------------------------------------------------------------
+    const float headerH = std::clamp(panelSize.y * 0.125f, 44.0f, 82.0f);
+    const float headerY = panelPos.y + pad * 0.75f;
+    const float logoFontSize = std::clamp(headerH * 0.56f, 18.0f, 38.0f);
+    const char* kLogo = "ViiSports Resort VR";
+    const ImVec2 logoSz = font->CalcTextSizeA(logoFontSize, FLT_MAX, 0.0f, kLogo);
+    const float logoY = headerY + (headerH - logoSz.y) * 0.5f;
+    DrawOutlinedTitle(dl, font, logoFontSize, ImVec2(innerX, logoY),
+                      kResortBlue, kWhite, IM_COL32(11, 102, 212, 85), kLogo, std::max(1.5f, 2.2f * s));
+
+    const float badgeFontSize = std::max(11.0f, 13.0f * s);
+    const float badgeX = innerX + logoSz.x + 12.0f * s;
+    const float badgeY = headerY + (headerH - (badgeFontSize + 8.0f * s)) * 0.5f;
+    DrawWuhuBadge(dl, font, ImVec2(badgeX, badgeY), "MULTIJUGADOR",
+                  kHeroTop, kHeroBot, kWhite, badgeFontSize, s);
+
+    // Right side of header: Exit, Config/Puertos, Device/LAN status pill
+    const float hdrBtnH = std::clamp(headerH * 0.72f, 30.0f, 48.0f);
+    const float hdrBtnY = headerY + (headerH - hdrBtnH) * 0.5f;
+    const float exitW = std::max(72.0f, 92.0f * s);
+    const float cfgLabelW =
+        font->CalcTextSizeA(std::max(12.0f, 16.0f * (s * 0.82f)), FLT_MAX, 0.0f, "Config / Puertos").x;
+    const float cfgW = std::max(146.0f, std::max(176.0f * s, cfgLabelW + hdrBtnH + 26.0f * s));
+    const float exitX = innerX + innerW - exitW;
+    const float cfgX = exitX - 8.0f * s - cfgW;
+
+    if (DrawWuhuGlossPill(dl, font, "##HdrExit", ImVec2(exitX, hdrBtnY), ImVec2(exitW, hdrBtnH),
+                          "Salir", nullptr, MedallionIcon::None, PillStyle::Coral,
+                          false, false, blockBgInput, s * 0.85f)) {
+        st.pendingAction = LobbyAction::Quit;
+    }
+    if (DrawWuhuGlossPill(dl, font, "##HdrCfg", ImVec2(cfgX, hdrBtnY), ImVec2(cfgW, hdrBtnH),
+                          "Config / Puertos", nullptr, MedallionIcon::Gear, PillStyle::AquaWhite,
+                          st.configModalOpen, st.inHandshake, blockBgInput, s * 0.82f)) {
+        st.configModalOpen = !st.configModalOpen;
+        st.modalFeedback.clear();
+    }
+
+    // Live device / LAN badge (drawn if there's clean room)
+    const char* deviceStatus =
+        mkw::netplay::LocalPlatformKind() == mkw::netplay::PlatformKind::Quest
+            ? "Quest | LAN Activa"
+            : "PC VR | LAN Activa";
+    const float devFont = std::max(11.0f, 13.5f * s);
+    const ImVec2 devTextSz = font->CalcTextSizeA(devFont, FLT_MAX, 0.0f, deviceStatus);
+    const float devPillW = devTextSz.x + 34.0f * s;
+    const float devPillH = hdrBtnH * 0.86f;
+    const float devX = cfgX - 10.0f * s - devPillW;
+    if (devX > badgeX + 125.0f * s) {
+        const ImVec2 d0(devX, headerY + (headerH - devPillH) * 0.5f);
+        const ImVec2 d1(d0.x + devPillW, d0.y + devPillH);
+        AddRoundedRectGradientV(dl, d0, d1, devPillH * 0.5f, kWhite, kPillTop, kPillMid);
+        dl->AddRect(d0, d1, kAquaRim, devPillH * 0.5f, 0, 1.5f);
+        const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(nowSec) * 3.5f);
+        const ImVec2 led(d0.x + 14.0f * s, (d0.y + d1.y) * 0.5f);
+        dl->AddCircleFilled(led, 6.5f * s, IM_COL32(36, 201, 122, static_cast<int>(65 + 70 * pulse)));
+        dl->AddCircleFilled(led, 4.0f * s, kEmerald);
+        dl->AddText(font, devFont, ImVec2(led.x + 10.0f * s, d0.y + (devPillH - devTextSz.y) * 0.5f),
+                    kTextNavy, deviceStatus);
+    }
+
+    const float headerBottomY = headerY + headerH + 6.0f * s;
+    dl->AddLine(ImVec2(innerX, headerBottomY), ImVec2(innerX + innerW, headerBottomY),
+                IM_COL32(94, 205, 245, 165), 1.5f);
+
+    // Query live network discovery snapshot once per frame
+    const auto rooms = mkw::netplay::GetDiscoveredRooms();
+    const auto channels = mkw::netplay::GetChannelStatuses();
+
+    // ------------------------------------------------------------------------
+    // 3. BOTTOM 10-CHANNEL NATIVE GLOSSY DIAL (reserved first so middle fits cleanly)
+    // ------------------------------------------------------------------------
+    const float dialH = std::clamp(panelSize.y * 0.225f, 84.0f, 164.0f);
+    const float dialY = panelEnd.y - pad * 0.85f - dialH;
+    const ImVec2 dial0(innerX, dialY);
+    const ImVec2 dial1(innerX + innerW, dialY + dialH);
+    const float dialRounding = 14.0f * s;
+
+    AddRoundedRectGradientV(dl, dial0, dial1, dialRounding,
+                            IM_COL32(250, 254, 255, 232),
+                            IM_COL32(236, 249, 255, 232),
+                            IM_COL32(216, 242, 255, 232));
+    dl->AddRect(dial0, dial1, kWhite, dialRounding, 0, 2.0f * s);
+    dl->AddRect(ImVec2(dial0.x + 1.5f, dial0.y + 1.5f), ImVec2(dial1.x - 1.5f, dial1.y - 1.5f),
+                IM_COL32(94, 205, 245, 175), dialRounding - 1.5f, 0, 1.0f);
+
+    const float dialPad = 10.0f * s;
+    const float dialHdrH = std::max(22.0f, 26.0f * s);
+    const float dialHdrFont = std::max(12.0f, 15.5f * s);
+    dl->AddText(font, dialHdrFont, ImVec2(dial0.x + dialPad, dial0.y + dialPad * 0.7f),
+                kTextHeaderCyan, "Canales 1 - 10 | Estado y Ping Rapido");
+
+    // Right controls in dial header: [Quick Join Waiting Channel CTA] + [Ping] + [Custom badge]
+    const float smallBtnH = std::max(22.0f, 25.0f * s);
+    const float smallBtnY = dial0.y + dialPad * 0.45f;
+    char customBadgeText[32];
+    if (st.useCustomPorts) {
+        std::snprintf(customBadgeText, sizeof(customBadgeText), "Custom :%d", st.customLocalPort);
+    } else {
+        std::snprintf(customBadgeText, sizeof(customBadgeText), "CH %d :%u", st.selectedChannel + 1,
+                      static_cast<unsigned>(mkw::netplay::ChannelHostPort(static_cast<uint32_t>(st.selectedChannel))));
+    }
+    const float customW = std::max(84.0f, 108.0f * s);
+    const float pingW = std::max(64.0f, 80.0f * s);
+    const float customX = dial1.x - dialPad - customW;
+    const float pingX = customX - 6.0f * s - pingW;
+
+    if (DrawWuhuGlossPill(dl, font, "##DialCustomBadge", ImVec2(customX, smallBtnY),
+                          ImVec2(customW, smallBtnH), customBadgeText, nullptr, MedallionIcon::None,
+                          st.useCustomPorts ? PillStyle::HeroBlue : PillStyle::AquaWhite,
+                          st.useCustomPorts, st.inHandshake, blockBgInput, s * 0.72f)) {
+        st.configModalOpen = true;
+    }
+    if (DrawWuhuGlossPill(dl, font, "##DialPingBtn", ImVec2(pingX, smallBtnY),
+                          ImVec2(pingW, smallBtnH), "Ping", nullptr, MedallionIcon::Ping,
+                          PillStyle::AquaWhite, (nowSec - st.lastProbeClickTime) < 0.6,
+                          st.inHandshake, blockBgInput, s * 0.72f)) {
+        mkw::netplay::TriggerFastChannelProbeNow();
+        st.lastProbeClickTime = nowSec;
+    }
+
+    // If selected channel is Waiting & compatible, show one-click Join CTA right beside Ping!
+    if (!st.useCustomPorts && !st.inHandshake &&
+        st.selectedChannel >= 0 && st.selectedChannel < static_cast<int>(mkw::netplay::kChannelCount)) {
+        const auto& selCh = channels[static_cast<size_t>(st.selectedChannel)];
+        if (selCh.state == mkw::netplay::RoomState::Waiting && selCh.compatible &&
+            selCh.current_players < selCh.max_players && !selCh.host_ip.empty()) {
+            char joinChLabel[48];
+            std::snprintf(joinChLabel, sizeof(joinChLabel), "Unirse a CH %d", st.selectedChannel + 1);
+            const float joinCtaW = std::max(106.0f, 134.0f * s);
+            const float joinCtaX = pingX - 8.0f * s - joinCtaW;
+            if (DrawWuhuGlossPill(dl, font, "##DialQuickJoin", ImVec2(joinCtaX, smallBtnY),
+                                  ImVec2(joinCtaW, smallBtnH), joinChLabel, nullptr, MedallionIcon::Join,
+                                  PillStyle::HeroBlue, false, false, blockBgInput, s * 0.74f)) {
+                mkw::netplay::DiscoveredRoom target{};
+                target.ip = selCh.host_ip;
+                target.name = selCh.room_name.empty() ? ("Canal " + std::to_string(st.selectedChannel + 1)) : selCh.room_name;
+                target.host_port = selCh.host_port;
+                target.client_port = selCh.client_port;
+                target.channel_index = selCh.channel_index;
+                target.current_players = selCh.current_players;
+                target.max_players = selCh.max_players > 0 ? selCh.max_players : 2;
+                target.input_delay_frames = static_cast<uint8_t>(st.inputDelay);
+                target.state = selCh.state;
+                target.platform = selCh.platform;
+                target.compatible = selCh.compatible;
+                st.joinTarget = target;
+                st.pendingAction = LobbyAction::JoinRoom;
+            }
+        }
+    }
+
+    // 10 glossy channel pills in a crisp 10-column horizontal strip
+    const float stripY = dial0.y + dialPad * 0.6f + dialHdrH + 4.0f * s;
+    const float stripH = std::max(38.0f, (dial1.y - dialPad * 0.75f) - stripY);
+    const float stripW = (dial1.x - dial0.x) - dialPad * 2.0f;
+    const float chGap = std::max(3.5f, 6.0f * s);
+    const float chW = (stripW - chGap * static_cast<float>(mkw::netplay::kChannelCount - 1u)) /
+                      static_cast<float>(mkw::netplay::kChannelCount);
+
+    for (uint32_t i = 0; i < mkw::netplay::kChannelCount; ++i) {
+        const auto& ch = channels[i];
+        const ImVec2 c0(dial0.x + dialPad + static_cast<float>(i) * (chW + chGap), stripY);
+        const ImVec2 c1(c0.x + chW, c0.y + stripH);
+        const bool isSelected = (!st.useCustomPorts && st.selectedChannel == static_cast<int>(i));
+
+        bool chClicked = false;
+        bool chHovered = false;
+        if (!st.inHandshake && !blockBgInput) {
+            ImGui::SetCursorScreenPos(c0);
+            char chId[24];
+            std::snprintf(chId, sizeof(chId), "##ChPill%u", i);
+            chClicked = ImGui::InvisibleButton(chId, ImVec2(chW, stripH));
+            chHovered = ImGui::IsItemHovered();
+        }
+
+        // Visual state colors
+        ImU32 topC = IM_COL32(236, 255, 246, 255);
+        ImU32 midC = IM_COL32(194, 247, 222, 255);
+        ImU32 botC = IM_COL32(132, 232, 186, 255);
+        ImU32 dotC = kEmerald;
+        ImU32 txtC = IM_COL32(18, 76, 52, 255);
+        char line2[28];
+
+        if (!ch.compatible || ch.state == mkw::netplay::RoomState::BuildMismatch) {
+            topC = IM_COL32(255, 238, 238, 255);
+            midC = IM_COL32(255, 200, 200, 255);
+            botC = IM_COL32(242, 146, 146, 255);
+            dotC = kCoral;
+            txtC = IM_COL32(126, 28, 28, 255);
+            std::snprintf(line2, sizeof(line2), "Build !=");
+        } else if (ch.state == mkw::netplay::RoomState::LocalPortBusy) {
+            topC = IM_COL32(255, 238, 238, 255);
+            midC = IM_COL32(255, 200, 200, 255);
+            botC = IM_COL32(242, 146, 146, 255);
+            dotC = kCoral;
+            txtC = IM_COL32(126, 28, 28, 255);
+            std::snprintf(line2, sizeof(line2), "Ocupado");
+        } else if (ch.state == mkw::netplay::RoomState::Waiting) {
+            topC = IM_COL32(226, 247, 255, 255);
+            midC = IM_COL32(146, 220, 255, 255);
+            botC = IM_COL32(68, 184, 250, 255);
+            dotC = kResortBlue;
+            txtC = IM_COL32(12, 54, 96, 255);
+            const unsigned maxP = ch.max_players > 0 ? ch.max_players : 2u;
+            if (ch.ping_ms > 0) {
+                std::snprintf(line2, sizeof(line2), "%u/%u %ums", ch.current_players, maxP, ch.ping_ms);
+            } else {
+                std::snprintf(line2, sizeof(line2), "%u/%u Esp.", ch.current_players, maxP);
+            }
+        } else if (ch.state == mkw::netplay::RoomState::InMatch) {
+            topC = IM_COL32(255, 248, 228, 255);
+            midC = IM_COL32(255, 224, 160, 255);
+            botC = IM_COL32(248, 192, 92, 255);
+            dotC = kAmber;
+            txtC = IM_COL32(106, 64, 12, 255);
+            std::snprintf(line2, sizeof(line2), "En Juego");
+        } else {
+            std::snprintf(line2, sizeof(line2), "Libre");
+        }
+
+        const float lift = (chHovered && !st.inHandshake) ? -2.0f * s : 0.0f;
+        const ImVec2 p0(c0.x, c0.y + lift);
+        const ImVec2 p1(c1.x, c1.y + lift);
+        const float chRound = std::min(12.0f * s, stripH * 0.34f);
+
+        dl->AddRectFilled(ImVec2(p0.x, p0.y + 2.5f * s), ImVec2(p1.x, p1.y + 3.5f * s),
+                          IM_COL32(12, 74, 130, 36), chRound);
+        if (isSelected || chHovered) {
+            dl->AddRect(ImVec2(p0.x - 2.5f * s, p0.y - 2.5f * s),
+                        ImVec2(p1.x + 2.5f * s, p1.y + 2.5f * s),
+                        isSelected ? kSelectedOrange : IM_COL32(255, 155, 26, 175),
+                        chRound + 2.5f * s, 0, isSelected ? 2.8f * s : 1.8f * s);
+        }
+        AddRoundedRectGradientV(dl, p0, p1, chRound, topC, midC, botC);
+        AddRoundedRectGradientV(dl, ImVec2(p0.x + 2.0f, p0.y + 2.0f),
+                                ImVec2(p1.x - 2.0f, p0.y + stripH * 0.46f),
+                                chRound * 0.8f,
+                                IM_COL32(255, 255, 255, 185), IM_COL32(255, 255, 255, 75),
+                                IM_COL32(255, 255, 255, 12), ImDrawFlags_RoundCornersTop);
+        dl->AddRect(p0, p1, kWhite, chRound, 0, std::max(1.5f, 2.0f * s));
+
+        char chTitle[12];
+        std::snprintf(chTitle, sizeof(chTitle), "CH %u", i + 1u);
+        const float chTitleFont = std::clamp(stripH * 0.32f, 11.5f, 17.5f);
+        const float chSubFont = std::clamp(stripH * 0.23f, 10.0f, 13.5f);
+        const ImVec2 tSz = font->CalcTextSizeA(chTitleFont, FLT_MAX, 0.0f, chTitle);
+        const ImVec2 sSz = font->CalcTextSizeA(chSubFont, FLT_MAX, 0.0f, line2);
+        const float dotR = std::max(3.0f, 3.8f * s);
+
+        dl->PushClipRect(ImVec2(p0.x + 2.0f, p0.y + 2.0f), ImVec2(p1.x - 2.0f, p1.y - 2.0f), true);
+        const float row1W = dotR * 2.0f + 4.0f * s + tSz.x;
+        const float row1X = p0.x + (chW - row1W) * 0.5f;
+        const float row1Y = p0.y + stripH * 0.16f;
+        dl->AddCircleFilled(ImVec2(row1X + dotR, row1Y + tSz.y * 0.5f), dotR, dotC, 12);
+        dl->AddText(font, chTitleFont, ImVec2(row1X + dotR * 2.0f + 4.0f * s, row1Y), txtC, chTitle);
+        dl->AddText(font, chSubFont,
+                    ImVec2(p0.x + std::max(2.0f, (chW - sSz.x) * 0.5f), p0.y + stripH * 0.56f),
+                    txtC, line2);
+        dl->PopClipRect();
+
+        if (chClicked) {
+            const bool alreadySelectedWaiting =
+                isSelected && ch.state == mkw::netplay::RoomState::Waiting && ch.compatible &&
+                ch.current_players < ch.max_players && !ch.host_ip.empty();
+            st.selectedChannel = static_cast<int>(i);
+            st.useCustomPorts = false;
+            st.errorBanner.clear();
+            if (alreadySelectedWaiting) {
+                mkw::netplay::DiscoveredRoom target{};
+                target.ip = ch.host_ip;
+                target.name = ch.room_name.empty() ? ("Canal " + std::to_string(i + 1u)) : ch.room_name;
+                target.host_port = ch.host_port;
+                target.client_port = ch.client_port;
+                target.channel_index = ch.channel_index;
+                target.current_players = ch.current_players;
+                target.max_players = ch.max_players > 0 ? ch.max_players : 2;
+                target.input_delay_frames = static_cast<uint8_t>(st.inputDelay);
+                target.state = ch.state;
+                target.platform = ch.platform;
+                target.compatible = ch.compatible;
+                st.joinTarget = target;
+                st.pendingAction = LobbyAction::JoinRoom;
+            }
+        }
+
+        if (chHovered) {
+            ImGui::BeginTooltip();
+            ImGui::Text("Canal %u  (Host :%u / Cliente :%u)", i + 1u,
+                        static_cast<unsigned>(ch.host_port), static_cast<unsigned>(ch.client_port));
+            if (!ch.room_name.empty()) {
+                ImGui::Text("Sala: %s (%s)", ch.room_name.c_str(), ch.host_ip.c_str());
+            }
+            if (ch.state == mkw::netplay::RoomState::Free) {
+                ImGui::TextUnformatted("Estado: Libre - clic para seleccionar y hostear");
+            } else if (ch.state == mkw::netplay::RoomState::Waiting && ch.compatible) {
+                ImGui::Text("Estado: Esperando (%u/%u, %u ms) - clic de nuevo para unirte",
+                            ch.current_players, ch.max_players, ch.ping_ms);
+            } else if (ch.state == mkw::netplay::RoomState::InMatch) {
+                ImGui::TextUnformatted("Estado: Partida en curso");
+            } else {
+                ImGui::TextUnformatted("Estado: Puerto ocupado o build distinto");
+            }
+            ImGui::EndTooltip();
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. MIDDLE WORK AREA (Action Column + Room Browser OR Connecting Overlay)
+    // ------------------------------------------------------------------------
+    float midTopY = headerBottomY + 12.0f * s;
+    const float midBotY = dialY - 12.0f * s;
+
+    if (!st.errorBanner.empty()) {
+        const float errH = std::max(28.0f, 34.0f * s);
+        const ImVec2 e0(innerX, midTopY);
+        const ImVec2 e1(innerX + innerW, midTopY + errH);
+        AddRoundedRectGradientV(dl, e0, e1, errH * 0.5f,
+                                IM_COL32(255, 224, 224, 245), IM_COL32(255, 198, 198, 245),
+                                IM_COL32(248, 170, 170, 245));
+        dl->AddRect(e0, e1, kCoral, errH * 0.5f, 0, 1.8f);
+        const float errFont = std::max(12.0f, 14.5f * s);
+        dl->AddText(font, errFont, ImVec2(e0.x + 14.0f * s, e0.y + (errH - errFont) * 0.5f),
+                    IM_COL32(132, 22, 22, 255), st.errorBanner.c_str());
+        if (DrawWuhuGlossPill(dl, font, "##DismissErr", ImVec2(e1.x - errH - 2.0f, e0.y + 3.0f),
+                              ImVec2(errH - 6.0f, errH - 6.0f), "", nullptr, MedallionIcon::Exit,
+                              PillStyle::Coral, false, false, blockBgInput, s * 0.65f)) {
+            st.errorBanner.clear();
+        }
+        midTopY += errH + 8.0f * s;
+    }
+
+    const float midH = std::max(120.0f, midBotY - midTopY);
+
+    if (st.inHandshake) {
+        // Live Connecting / Syncing Overlay inside the Wuhu panel
+        const mkw::netplay::HandshakeStatus hs = mkw::netplay::GetHandshakeStatus();
+        const float cardW = std::min(innerW * 0.78f, 760.0f * s);
+        const float cardH = std::min(midH * 0.92f, 360.0f * s);
+        const ImVec2 c0(innerX + (innerW - cardW) * 0.5f, midTopY + (midH - cardH) * 0.5f);
+        const ImVec2 c1(c0.x + cardW, c0.y + cardH);
+        const float cardRound = 20.0f * s;
+
+        AddSoftDropShadow(dl, c0, c1, cardRound, s * 1.2f);
+        AddRoundedRectGradientV(dl, c0, c1, cardRound, kWhite, kCardInnerTint, kPillMid);
+        dl->AddRect(c0, c1, kWhite, cardRound, 0, 3.0f * s);
+        dl->AddRect(ImVec2(c0.x + 2.5f * s, c0.y + 2.5f * s), ImVec2(c1.x - 2.5f * s, c1.y - 2.5f * s),
+                    kAquaRim, cardRound - 2.0f * s, 0, 1.5f);
+
+        // Spinning aqua ring
+        const ImVec2 spinC(c0.x + cardW * 0.5f, c0.y + cardH * 0.22f);
+        const float spinR = std::clamp(cardH * 0.11f, 16.0f, 32.0f);
+        dl->AddCircle(spinC, spinR, IM_COL32(157, 224, 250, 150), 32, 4.0f * s);
+        const float ang = static_cast<float>(nowSec) * 4.2f;
+        dl->PathArcTo(spinC, spinR, ang, ang + 2.2f, 20);
+        dl->PathStroke(kResortBlue, 0, 4.5f * s);
+
+        std::string statusTitle = st.connectingTitle;
+        std::string statusSub = hs.message.empty() ? st.connectingDetail : hs.message;
+        if (hs.stage == mkw::netplay::HandshakeStage::SyncingFile) {
+            statusTitle = "Sincronizando Miis y partida...";
+            char fileBuf[160];
+            std::snprintf(fileBuf, sizeof(fileBuf), "Archivo %d/%d (setting.txt / RFL_DB.dat / Sports2.dat)  %s",
+                          std::max(1, hs.file_index), std::max(1, hs.total_files),
+                          hs.message.c_str());
+            statusSub = fileBuf;
+        }
+
+        const float tFont = std::clamp(cardH * 0.085f, 15.0f, 26.0f);
+        const float sFont = std::clamp(cardH * 0.058f, 12.0f, 17.5f);
+        const ImVec2 tSz = font->CalcTextSizeA(tFont, FLT_MAX, 0.0f, statusTitle.c_str());
+        const ImVec2 sSz = font->CalcTextSizeA(sFont, FLT_MAX, 0.0f, statusSub.c_str());
+        dl->AddText(font, tFont, ImVec2(c0.x + (cardW - tSz.x) * 0.5f, c0.y + cardH * 0.39f),
+                    kResortBlue, statusTitle.c_str());
+        dl->AddText(font, sFont, ImVec2(c0.x + std::max(12.0f, (cardW - sSz.x) * 0.5f), c0.y + cardH * 0.51f),
+                    kTextSlate, statusSub.c_str());
+
+        // Glossy aqua progress bar
+        const float barW = cardW * 0.78f;
+        const float barH = std::clamp(cardH * 0.085f, 14.0f, 24.0f);
+        const ImVec2 b0(c0.x + (cardW - barW) * 0.5f, c0.y + cardH * 0.62f);
+        const ImVec2 b1(b0.x + barW, b0.y + barH);
+        const float bRound = barH * 0.5f;
+        dl->AddRectFilled(b0, b1, IM_COL32(212, 236, 248, 255), bRound);
+        dl->AddRect(b0, b1, kAquaRim, bRound, 0, 1.5f);
+
+        if (hs.stage == mkw::netplay::HandshakeStage::SyncingFile) {
+            const float prog = std::clamp(hs.file_progress, 0.05f, 1.0f);
+            const ImVec2 f1(b0.x + std::max(barH, barW * prog), b1.y);
+            AddRoundedRectGradientV(dl, b0, f1, bRound, kHeroTop, kHeroMid, kHeroBot);
+            AddRoundedRectGradientV(dl, ImVec2(b0.x + 2.0f, b0.y + 2.0f),
+                                    ImVec2(f1.x - 2.0f, b0.y + barH * 0.48f), bRound * 0.7f,
+                                    IM_COL32(255, 255, 255, 165), IM_COL32(255, 255, 255, 65),
+                                    IM_COL32(255, 255, 255, 10), ImDrawFlags_RoundCornersTop);
+        } else {
+            // Smooth oscillating shimmer pill while waiting for peer
+            const float segW = barW * 0.30f;
+            const float phase = 0.5f - 0.5f * std::cos(static_cast<float>(nowSec) * 2.8f);
+            const ImVec2 f0(b0.x + (barW - segW) * phase, b0.y);
+            const ImVec2 f1(f0.x + segW, b1.y);
+            AddRoundedRectGradientV(dl, f0, f1, bRound, kHeroTop, kHeroMid, kHeroBot);
+        }
+
+        // Big glossy Cancel button
+        const float cancelW = std::clamp(cardW * 0.36f, 150.0f, 260.0f);
+        const float cancelH = std::clamp(cardH * 0.17f, 38.0f, 56.0f);
+        if (DrawWuhuGlossPill(dl, font, "##CancelHandshake",
+                              ImVec2(c0.x + (cardW - cancelW) * 0.5f, c1.y - cancelH - 18.0f * s),
+                              ImVec2(cancelW, cancelH), "Cancelar", nullptr, MedallionIcon::Cancel,
+                              PillStyle::Coral, false, false, false, s)) {
+            st.pendingAction = LobbyAction::CancelHandshake;
+        }
+    } else {
+        // Left Action Column (~34% width)
+        const float leftW = innerW * 0.34f;
+        const float colGap = 16.0f * s;
+        const float pillGap = 12.0f * s;
+        const float pillH = std::clamp((midH - pillGap * 2.0f) / 3.0f, 48.0f, 128.0f);
+        const float totalPillsH = pillH * 3.0f + pillGap * 2.0f;
+        const float leftStartY = midTopY + std::max(0.0f, (midH - totalPillsH) * 0.5f);
+
+        // 1. Jugar Solo
+        if (DrawWuhuGlossPill(dl, font, "##BtnSolo", ImVec2(innerX, leftStartY), ImVec2(leftW, pillH),
+                              "Jugar Solo", "1 Jugador Offline", MedallionIcon::Solo,
+                              PillStyle::AquaWhite, false, false, blockBgInput, s)) {
+            st.pendingAction = LobbyAction::Solo;
+        }
+
+        // 2. Crear Sala (Hero Sky-Blue)
+        char hostSub[64];
+        if (st.useCustomPorts) {
+            std::snprintf(hostSub, sizeof(hostSub), "Anfitrion | Puerto :%d (%dP)",
+                          st.customLocalPort, st.playerCount);
+        } else {
+            const uint32_t ch = static_cast<uint32_t>(st.selectedChannel);
+            std::snprintf(hostSub, sizeof(hostSub), "Anfitrion | Canal %u (:%u, %dP)",
+                          ch + 1u, static_cast<unsigned>(mkw::netplay::ChannelHostPort(ch)), st.playerCount);
+        }
+        if (DrawWuhuGlossPill(dl, font, "##BtnHost", ImVec2(innerX, leftStartY + pillH + pillGap),
+                              ImVec2(leftW, pillH), "Crear Sala", hostSub, MedallionIcon::Host,
+                              PillStyle::HeroBlue, false, false, blockBgInput, s)) {
+            st.pendingAction = LobbyAction::Host;
+        }
+
+        // 3. IP / Tailscale y Puertos
+        char ipSub[64];
+        if (!st.remoteIp.empty() && st.remoteIp != "127.0.0.1") {
+            std::snprintf(ipSub, sizeof(ipSub), "Remoto: %s", st.remoteIp.c_str());
+        } else {
+            std::snprintf(ipSub, sizeof(ipSub), "Conexion Remota / Custom");
+        }
+        if (DrawWuhuGlossPill(dl, font, "##BtnIpPorts", ImVec2(innerX, leftStartY + (pillH + pillGap) * 2.0f),
+                              ImVec2(leftW, pillH), "IP / Tailscale y Puertos", ipSub, MedallionIcon::Network,
+                              PillStyle::AquaWhite, st.configModalOpen, false, blockBgInput, s)) {
+            st.configModalOpen = true;
+            st.modalFeedback.clear();
+        }
+
+        // Right Multi-Room Browser (~64% width)
+        const float rightX = innerX + leftW + colGap;
+        const float rightW = innerW - leftW - colGap;
+        const ImVec2 br0(rightX, midTopY);
+        const ImVec2 br1(rightX + rightW, midBotY);
+        const float brRound = 16.0f * s;
+
+        AddSoftDropShadow(dl, br0, br1, brRound, s);
+        AddRoundedRectGradientV(dl, br0, br1, brRound,
+                                IM_COL32(252, 255, 255, 238),
+                                IM_COL32(238, 250, 255, 236),
+                                IM_COL32(222, 245, 255, 236));
+        dl->AddRect(br0, br1, kWhite, brRound, 0, 2.5f * s);
+        dl->AddRect(ImVec2(br0.x + 2.0f, br0.y + 2.0f), ImVec2(br1.x - 2.0f, br1.y - 2.0f),
+                    IM_COL32(94, 205, 245, 185), brRound - 2.0f, 0, 1.2f);
+
+        // Browser header strip
+        const float brHdrH = std::max(34.0f, 44.0f * s);
+        AddRoundedRectGradientV(dl, ImVec2(br0.x + 2.0f, br0.y + 2.0f),
+                                ImVec2(br1.x - 2.0f, br0.y + brHdrH),
+                                brRound - 2.0f,
+                                IM_COL32(255, 255, 255, 230),
+                                IM_COL32(234, 248, 255, 215),
+                                IM_COL32(216, 242, 255, 200),
+                                ImDrawFlags_RoundCornersTop);
+        dl->AddLine(ImVec2(br0.x + 8.0f * s, br0.y + brHdrH),
+                    ImVec2(br1.x - 8.0f * s, br0.y + brHdrH),
+                    IM_COL32(94, 205, 245, 155), 1.2f);
+
+        const float brTitleFont = std::max(13.5f, 18.5f * s);
+        const char* kBrowserTitle = "Salas Activas en Red";
+        const ImVec2 btSz = font->CalcTextSizeA(brTitleFont, FLT_MAX, 0.0f, kBrowserTitle);
+        dl->AddText(font, brTitleFont,
+                    ImVec2(br0.x + 14.0f * s, br0.y + (brHdrH - btSz.y) * 0.5f),
+                    kTextHeaderCyan, kBrowserTitle);
+
+        char countBuf[24];
+        std::snprintf(countBuf, sizeof(countBuf), "%zu %s", rooms.size(), rooms.size() == 1 ? "sala" : "salas");
+        DrawWuhuBadge(dl, font,
+                      ImVec2(br0.x + 14.0f * s + btSz.x + 10.0f * s,
+                             br0.y + (brHdrH - (badgeFontSize + 7.0f * s)) * 0.5f),
+                      countBuf, kPillTop, kPillBot, kTextNavy, badgeFontSize, s * 0.9f);
+
+        // Circular glossy Refresh button
+        const float refSz = std::max(26.0f, brHdrH - 10.0f * s);
+        if (DrawWuhuGlossPill(dl, font, "##BtnRefreshRooms",
+                              ImVec2(br1.x - refSz - 10.0f * s, br0.y + (brHdrH - refSz) * 0.5f),
+                              ImVec2(refSz, refSz), "", nullptr, MedallionIcon::Refresh,
+                              PillStyle::AquaWhite, (nowSec - st.lastProbeClickTime) < 0.6,
+                              false, blockBgInput, s * 0.85f)) {
+            mkw::netplay::TriggerFastChannelProbeNow();
+            st.lastProbeClickTime = nowSec;
+        }
+
+        // Scrollable Room List
+        const float listPad = 10.0f * s;
+        const ImVec2 listPos(br0.x + listPad, br0.y + brHdrH + listPad * 0.75f);
+        const ImVec2 listSize(rightW - listPad * 2.0f, std::max(40.0f, (br1.y - listPad) - listPos.y));
+        ImGui::SetCursorScreenPos(listPos);
+        ImGui::BeginChild("##WuhuRoomBrowserList", listSize, false, ImGuiWindowFlags_NoBackground);
+        ImDrawList* listDl = ImGui::GetWindowDrawList();
+
+        if (rooms.empty()) {
+            // Friendly pulsing radar empty state
+            const ImVec2 emptyCenter(listPos.x + listSize.x * 0.5f, listPos.y + listSize.y * 0.36f);
+            const float baseR = std::clamp(listSize.y * 0.14f, 16.0f, 34.0f);
+            const float phase1 = static_cast<float>(std::fmod(nowSec * 0.65, 1.0));
+            const float phase2 = static_cast<float>(std::fmod(nowSec * 0.65 + 0.5, 1.0));
+            listDl->AddCircle(emptyCenter, baseR * (0.7f + phase1 * 1.5f),
+                              IM_COL32(21, 153, 216, static_cast<int>((1.0f - phase1) * 145.0f)), 32, 2.2f * s);
+            listDl->AddCircle(emptyCenter, baseR * (0.7f + phase2 * 1.5f),
+                              IM_COL32(30, 200, 232, static_cast<int>((1.0f - phase2) * 145.0f)), 32, 2.2f * s);
+            listDl->AddCircleFilled(emptyCenter, baseR * 0.72f, kWhite, 28);
+            listDl->AddCircle(emptyCenter, baseR * 0.72f, kAquaRim, 28, 2.0f * s);
+            DrawMedallionIcon(listDl, emptyCenter, baseR * 0.72f, MedallionIcon::Network, kResortBlue, s);
+
+            const char* kEmptyMain = "Buscando salas en Wi-Fi / LAN (:27887) y Canales 1-10...";
+            const char* kEmptyTip = "Crea una sala o conecta por IP/Tailscale";
+            const float emFont = std::max(12.5f, 16.0f * s);
+            const float tipFont = std::max(11.5f, 13.5f * s);
+            const ImVec2 emSz = font->CalcTextSizeA(emFont, FLT_MAX, 0.0f, kEmptyMain);
+            const ImVec2 tipSz = font->CalcTextSizeA(tipFont, FLT_MAX, 0.0f, kEmptyTip);
+            listDl->AddText(font, emFont,
+                            ImVec2(listPos.x + std::max(4.0f, (listSize.x - emSz.x) * 0.5f),
+                                   emptyCenter.y + baseR * 1.35f),
+                            kTextNavy, kEmptyMain);
+            listDl->AddText(font, tipFont,
+                            ImVec2(listPos.x + std::max(4.0f, (listSize.x - tipSz.x) * 0.5f),
+                                   emptyCenter.y + baseR * 1.35f + emSz.y + 6.0f * s),
+                            kTextSlate, kEmptyTip);
+        } else {
+            const float rowW = std::max(160.0f, ImGui::GetContentRegionAvail().x - 4.0f);
+            const float rowH = std::clamp(74.0f * s, 56.0f, 92.0f);
+            const float rowGap = 8.0f * s;
+
+            for (size_t idx = 0; idx < rooms.size(); ++idx) {
+                const auto& r = rooms[idx];
+                const ImVec2 r0 = ImGui::GetCursorScreenPos();
+                const ImVec2 r1(r0.x + rowW, r0.y + rowH);
+                const float rRound = 14.0f * s;
+
+                AddSoftDropShadow(listDl, r0, r1, rRound, s * 0.75f);
+                AddRoundedRectGradientV(listDl, r0, r1, rRound, kWhite, IM_COL32(246, 252, 255, 255), kPillMid);
+                listDl->AddRect(r0, r1, kWhite, rRound, 0, 2.2f * s);
+                listDl->AddRect(ImVec2(r0.x + 1.5f, r0.y + 1.5f), ImVec2(r1.x - 1.5f, r1.y - 1.5f),
+                                IM_COL32(94, 205, 245, 195), rRound - 1.5f, 0, 1.2f);
+
+                // Join button on the right
+                const bool isFull = r.max_players > 0 && r.current_players >= r.max_players;
+                const bool joinable =
+                    r.compatible && r.state == mkw::netplay::RoomState::Waiting && !isFull;
+                const char* btnLabel = joinable ? "Unirse"
+                                                : (!r.compatible || r.state == mkw::netplay::RoomState::BuildMismatch)
+                                                      ? "Build !="
+                                                      : (r.state == mkw::netplay::RoomState::InMatch) ? "En Juego"
+                                                                                                      : "Llena";
+                const float joinW = std::clamp(rowW * 0.23f, 84.0f, 134.0f);
+                const float joinH = std::clamp(rowH * 0.62f, 32.0f, 48.0f);
+                const ImVec2 joinPos(r1.x - joinW - 10.0f * s, r0.y + (rowH - joinH) * 0.5f);
+
+                char joinId[32];
+                std::snprintf(joinId, sizeof(joinId), "##JoinRoom%zu", idx);
+                if (DrawWuhuGlossPill(listDl, font, joinId, joinPos, ImVec2(joinW, joinH),
+                                      btnLabel, nullptr, joinable ? MedallionIcon::Join : MedallionIcon::None,
+                                      joinable ? PillStyle::HeroBlue : PillStyle::Muted,
+                                      false, !joinable, blockBgInput, s * 0.85f)) {
+                    st.joinTarget = r;
+                    st.pendingAction = LobbyAction::JoinRoom;
+                }
+
+                // Left content clipped cleanly away from the Join button
+                const float textAreaRight = joinPos.x - 10.0f * s;
+                listDl->PushClipRect(ImVec2(r0.x + 8.0f * s, r0.y + 4.0f),
+                                     ImVec2(textAreaRight, r1.y - 4.0f), true);
+
+                // Top row: Room Name + Channel badge + Platform pill
+                const float nameFont = std::clamp(rowH * 0.28f, 13.0f, 21.0f);
+                const float metaFont = std::clamp(rowH * 0.20f, 11.0f, 15.0f);
+                const char* displayName = r.name.empty() ? "Sala Wuhu" : r.name.c_str();
+                const ImVec2 nameSz = font->CalcTextSizeA(nameFont, FLT_MAX, 0.0f, displayName);
+                const float topRowY = r0.y + rowH * 0.16f;
+                listDl->AddText(font, nameFont, ImVec2(r0.x + 12.0f * s, topRowY), kTextNavy, displayName);
+
+                float badgeCursorX = r0.x + 12.0f * s + nameSz.x + 8.0f * s;
+                char chBadge[24];
+                if (r.channel_index < mkw::netplay::kChannelCount) {
+                    std::snprintf(chBadge, sizeof(chBadge), "CH %u", static_cast<unsigned>(r.channel_index + 1u));
+                } else {
+                    std::snprintf(chBadge, sizeof(chBadge), "Custom :%u", static_cast<unsigned>(r.host_port));
+                }
+                badgeCursorX += DrawWuhuBadge(listDl, font, ImVec2(badgeCursorX, topRowY - 1.0f), chBadge,
+                                              kHeroTop, kHeroBot, kWhite, metaFont * 0.9f, s * 0.8f) +
+                                6.0f * s;
+                DrawWuhuBadge(listDl, font, ImVec2(badgeCursorX, topRowY - 1.0f), PlatformLabel(r.platform),
+                              kPillTop, kPillBot, kTextNavy, metaFont * 0.9f, s * 0.8f);
+
+                // Bottom row: Status badge + Players + Ping + Host IP
+                const float botRowY = r0.y + rowH * 0.56f;
+                const char* statusText = "Esperando";
+                ImU32 stTop = IM_COL32(72, 224, 148, 255);
+                ImU32 stBot = kEmerald;
+                if (!r.compatible || r.state == mkw::netplay::RoomState::BuildMismatch) {
+                    statusText = "Build distinto";
+                    stTop = IM_COL32(252, 114, 114, 255);
+                    stBot = kCoral;
+                } else if (r.state == mkw::netplay::RoomState::InMatch) {
+                    statusText = "En Partida";
+                    stTop = IM_COL32(255, 198, 86, 255);
+                    stBot = kAmber;
+                } else if (r.state == mkw::netplay::RoomState::LocalPortBusy) {
+                    statusText = "Ocupado";
+                    stTop = IM_COL32(252, 114, 114, 255);
+                    stBot = kCoral;
+                }
+                const float stW = DrawWuhuBadge(listDl, font, ImVec2(r0.x + 12.0f * s, botRowY), statusText,
+                                                stTop, stBot, kWhite, metaFont * 0.88f, s * 0.78f);
+
+                char metaBuf[96];
+                if (r.ping_ms > 0) {
+                    std::snprintf(metaBuf, sizeof(metaBuf), "%u/%u  |  %u ms  |  %s",
+                                  static_cast<unsigned>(r.current_players),
+                                  static_cast<unsigned>(r.max_players > 0 ? r.max_players : 2u),
+                                  r.ping_ms, r.ip.c_str());
+                } else {
+                    std::snprintf(metaBuf, sizeof(metaBuf), "%u/%u  |  LAN  |  %s",
+                                  static_cast<unsigned>(r.current_players),
+                                  static_cast<unsigned>(r.max_players > 0 ? r.max_players : 2u),
+                                  r.ip.c_str());
+                }
+                listDl->AddText(font, metaFont,
+                                ImVec2(r0.x + 12.0f * s + stW + 10.0f * s, botRowY + 2.5f * s),
+                                kTextSlate, metaBuf);
+
+                listDl->PopClipRect();
+                ImGui::SetCursorScreenPos(r0);
+                ImGui::Dummy(ImVec2(rowW, rowH + rowGap));
+            }
+        }
+        ImGui::EndChild();
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. MODAL SHEET OVERLAY (IP / Tailscale & Custom Ports)
+    // ------------------------------------------------------------------------
+    if (st.configModalOpen && !st.inHandshake) {
+        DrawLobbyModalSheet(dl, font, st, panelPos, panelSize, s, nowSec);
+    }
+
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+}
+
+void DrawLobbyVrPanel(LobbyState& st, double nowSec) {
+    VrSettingsPanel& panel = g_vrSettingsPanel;
+    if (!mkw::vr::OpenXRIsRunning()) {
+        aurora_imgui_set_stereo_overlay(nullptr, 0.0f);
+        return;
+    }
+    if (!mkw::vr::OpenXRSettingsPanelOpen()) {
+        mkw::vr::OpenXRSetSettingsPanelOpen(true);
+    }
+    if (panel.context == nullptr) {
+        panel.context = CreateVrSettingsPanelContext();
+    }
+    const mkw::vr::OpenXRSettingsPanelPointer pointer = mkw::vr::OpenXRTakeSettingsPanelPointer();
+    const Clock::time_point now = Clock::now();
+    float deltaSeconds = 1.0f / 60.0f;
+    if (panel.lastFrame != Clock::time_point{}) {
+        deltaSeconds = std::clamp(std::chrono::duration<float>(now - panel.lastFrame).count(), 1.0e-4f, 0.25f);
+    }
+    panel.lastFrame = now;
+
+    ImGuiContext* const desktop = ImGui::GetCurrentContext();
+    ImGui::SetCurrentContext(panel.context);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(mkw::vr::kSettingsPanelWidthPixels, mkw::vr::kSettingsPanelHeightPixels);
+    io.DeltaTime = deltaSeconds;
+    if (pointer.valid) {
+        io.AddMousePosEvent(pointer.x, pointer.y);
+    } else {
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+    }
+    if (pointer.select != panel.selectHeld) {
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, pointer.select);
+        panel.selectHeld = pointer.select;
+    }
+    if (pointer.wheel != 0.0f) {
+        io.AddMouseWheelEvent(0.0f, pointer.wheel);
+    }
+    ImGui::NewFrame();
+    DrawWuhuLobbyFrame(st, /*isVrPanel=*/true, nowSec);
+    ImGui::Render();
+    ImDrawData* const drawData = ImGui::GetDrawData();
+    ImGui::SetCurrentContext(desktop);
+    aurora_imgui_set_stereo_overlay(drawData, mkw::vr::kSettingsPanelWidthFraction);
+}
+
+} // namespace wuhu_lobby
 } // namespace
 
+bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::path& nandRoot) {
+    wuhu_lobby::EnsureBackdropTextureLoaded();
+
+#if !defined(__ANDROID__)
+    // Ensure desktop cursor is visible while interacting with the pre-boot lobby.
+    if (ImGui::GetCurrentContext() != nullptr) {
+        ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+    }
+    SDL_ShowCursor();
+    g_cursorHidden = false;
+#endif
+
+    wuhu_lobby::LobbyState st{};
+    st.roomName = g_netplayRoomName.empty() ? DefaultNetplayRoomName() : g_netplayRoomName;
+    st.remoteIp = !outConfig.peer_host.empty() ? outConfig.peer_host : g_netplayPeerHost;
+    st.selectedChannel = std::clamp(g_netplayChannel, 0, static_cast<int>(mkw::netplay::kChannelCount) - 1);
+    st.customLocalPort = static_cast<int>(outConfig.local_port);
+    st.customPeerPort = static_cast<int>(outConfig.peer_port);
+    st.playerCount = std::clamp(static_cast<int>(outConfig.player_count < 2 ? 2 : outConfig.player_count), 2, 4);
+    st.inputDelay = std::clamp(static_cast<int>(outConfig.input_delay_frames), 1, 6);
+    st.showLobby = g_netplayShowLobby;
+    st.desyncInterval = outConfig.desync_check_interval;
+    st.userDataDir = outConfig.user_data_dir;
+
+    wuhu_lobby::StartPassiveLobbyDiscovery(st);
+    if (mkw::vr::OpenXRIsRunning()) {
+        mkw::vr::OpenXRSetSettingsPanelOpen(true);
+    }
+
+    const Clock::time_point startTime = Clock::now();
+    bool running = true;
+    bool bootGame = false;
+
+    while (running) {
+        const Clock::time_point frameStart = Clock::now();
+        const double nowSec = std::chrono::duration<double>(frameStart - startTime).count();
+
+        // 1. Pump Aurora/SDL events
+        if (const AuroraEvent* events = aurora_update()) {
+            for (const AuroraEvent* ev = events; ev->type != AURORA_NONE; ++ev) {
+                switch (ev->type) {
+                case AURORA_EXIT:
+                    running = false;
+                    bootGame = false;
+                    break;
+                case AURORA_WINDOW_MOVED:
+                    if (aurora_get_display_mode() == AURORA_DISPLAY_MODE_WINDOWED) {
+                        WindowPlacementPersistence::x = ev->windowPos.x;
+                        WindowPlacementPersistence::y = ev->windowPos.y;
+                        WindowPlacementPersistence::positionDirty = true;
+                        WindowPlacementPersistence::changedAt = Clock::now();
+                    }
+                    break;
+                case AURORA_WINDOW_RESIZED:
+#if !defined(__ANDROID__) && !defined(MKW_PLATFORM_VISIONOS)
+                    if (aurora_get_display_mode() == AURORA_DISPLAY_MODE_WINDOWED &&
+                        !aurora_window_aspect_locked() &&
+                        ev->windowSize.width != 0 && ev->windowSize.height != 0) {
+                        WindowPlacementPersistence::width = ev->windowSize.width;
+                        WindowPlacementPersistence::height = ev->windowSize.height;
+                        WindowPlacementPersistence::sizeDirty = true;
+                        WindowPlacementPersistence::changedAt = Clock::now();
+                    }
+#endif
+                    g_mkwDynamicAspectSurfacePending.store(true, std::memory_order_release);
+                    break;
+                case AURORA_DISPLAY_SCALE_CHANGED:
+                    g_mkwDynamicAspectSurfacePending.store(true, std::memory_order_release);
+                    break;
+                case AURORA_SDL_EVENT:
+                    if (IsToggleKey(ev->sdl, SDL_SCANCODE_ESCAPE)) {
+                        if (st.configModalOpen) {
+                            st.configModalOpen = false;
+                        } else if (st.inHandshake) {
+                            st.pendingAction = wuhu_lobby::LobbyAction::CancelHandshake;
+                        }
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+            WindowPlacementPersistence::Flush();
+        }
+        if (!running) {
+            break;
+        }
+
+        // 2. Render Desktop + VR Lobby frames
+        if (aurora_begin_frame()) {
+            // Ensure Aurora's frame worker finished reading any previous VR panel ImDrawData
+            aurora_wait_for_frame_worker();
+            aurora_imgui_host_frame_begin();
+            wuhu_lobby::DrawWuhuLobbyFrame(st, /*isVrPanel=*/false, nowSec);
+            void* hostImguiFrame = aurora_imgui_host_frame_end();
+            wuhu_lobby::DrawLobbyVrPanel(st, nowSec);
+            mkw::vr::OpenXRServiceProducerFrameBoundary();
+            aurora_end_frame_ex(AURORA_STEREO_CONTENT_TAG_UNKNOWN, hostImguiFrame);
+        }
+
+        // 3. Process queued user action (once per frame, shared between Desktop & VR)
+        const wuhu_lobby::LobbyAction action = std::exchange(st.pendingAction, wuhu_lobby::LobbyAction::None);
+        switch (action) {
+        case wuhu_lobby::LobbyAction::None:
+            break;
+        case wuhu_lobby::LobbyAction::Quit:
+            if (st.inHandshake) {
+                mkw::netplay::CancelAsyncHandshake();
+            }
+            running = false;
+            bootGame = false;
+            break;
+        case wuhu_lobby::LobbyAction::Solo:
+            mkw::netplay::StopDiscovery();
+            outConfig.role = mkw::netplay::Role::Off;
+            outConfig.deterministic_clock = false;
+            outConfig.local_player_index = 0;
+            outConfig.player_count = 1;
+            running = false;
+            bootGame = true;
+            break;
+        case wuhu_lobby::LobbyAction::Host: {
+            const uint32_t ch = static_cast<uint32_t>(
+                std::clamp(st.selectedChannel, 0, static_cast<int>(mkw::netplay::kChannelCount) - 1));
+            const uint16_t hostPort = st.useCustomPorts
+                                          ? static_cast<uint16_t>(std::clamp(st.customLocalPort, 1, 65535))
+                                          : mkw::netplay::ChannelHostPort(ch);
+            const uint16_t clientPort = st.useCustomPorts
+                                            ? static_cast<uint16_t>(std::clamp(st.customPeerPort, 1, 65535))
+                                            : mkw::netplay::ChannelClientPort(ch);
+            if (!mkw::netplay::IsLocalUdpPortFree(hostPort)) {
+                char errBuf[140];
+                std::snprintf(errBuf, sizeof(errBuf),
+                              "El puerto UDP %u esta ocupado localmente. Elige otro canal verde o un puerto personalizado.",
+                              static_cast<unsigned>(hostPort));
+                st.errorBanner = errBuf;
+                break;
+            }
+            mkw::netplay::Config cfg{};
+            cfg.role = mkw::netplay::Role::Host;
+            cfg.deterministic_clock = true;
+            cfg.local_player_index = 0;
+            cfg.player_count = static_cast<uint8_t>(std::clamp(st.playerCount, 2, 4));
+            cfg.peer_host = st.remoteIp.empty() ? "127.0.0.1" : st.remoteIp;
+            cfg.local_port = hostPort;
+            cfg.peer_port = clientPort;
+            cfg.input_delay_frames = static_cast<uint32_t>(std::clamp(st.inputDelay, 1, 6));
+            cfg.desync_check_interval = st.desyncInterval;
+            cfg.user_data_dir = st.userDataDir;
+            cfg.channel_index = st.useCustomPorts ? static_cast<uint8_t>(0xFF) : static_cast<uint8_t>(ch);
+            cfg.room_name = st.roomName;
+
+            mkw::netplay::StopDiscovery();
+            if (!mkw::netplay::Initialize(cfg)) {
+                st.errorBanner = "No se pudo abrir el socket UDP del anfitrion. Intenta otro canal.";
+                wuhu_lobby::StartPassiveLobbyDiscovery(st);
+                break;
+            }
+            mkw::netplay::StartDiscovery(true, st.roomName,
+                                         st.useCustomPorts ? static_cast<uint8_t>(0xFF) : static_cast<uint8_t>(ch),
+                                         hostPort, cfg.player_count,
+                                         static_cast<uint8_t>(cfg.input_delay_frames),
+                                         wuhu_lobby::UnicastDiscoveryTarget(st));
+            if (!mkw::netplay::BeginAsyncHandshake(nandRoot)) {
+                st.errorBanner = "No se pudo iniciar la espera de conexion (handshake).";
+                mkw::netplay::Shutdown();
+                wuhu_lobby::StartPassiveLobbyDiscovery(st);
+                break;
+            }
+            st.activeConfig = cfg;
+            st.inHandshake = true;
+            st.hostingHandshake = true;
+            st.errorBanner.clear();
+            char titleBuf[128];
+            if (st.useCustomPorts) {
+                std::snprintf(titleBuf, sizeof(titleBuf),
+                              "Esperando Jugador 2 en Puerto Custom :%u...", static_cast<unsigned>(hostPort));
+            } else {
+                std::snprintf(titleBuf, sizeof(titleBuf),
+                              "Esperando Jugador 2 en Canal %u (puerto %u)...", ch + 1u, static_cast<unsigned>(hostPort));
+            }
+            st.connectingTitle = titleBuf;
+            st.connectingDetail = "Sala '" + st.roomName + "' visible en LAN (:27887) y Canales 1-10";
+            break;
+        }
+        case wuhu_lobby::LobbyAction::JoinRoom: {
+            const auto& r = st.joinTarget;
+            mkw::netplay::Config cfg{};
+            cfg.role = mkw::netplay::Role::Client;
+            cfg.deterministic_clock = true;
+            cfg.local_player_index = 1;
+            cfg.player_count = r.max_players >= 2 ? r.max_players : static_cast<uint8_t>(st.playerCount);
+            cfg.peer_host = r.ip;
+            cfg.local_port = r.client_port != 0 ? r.client_port : static_cast<uint16_t>(r.host_port + 1u);
+            cfg.peer_port = r.host_port;
+            cfg.input_delay_frames = r.input_delay_frames > 0
+                                         ? static_cast<uint32_t>(r.input_delay_frames)
+                                         : static_cast<uint32_t>(std::clamp(st.inputDelay, 1, 6));
+            cfg.desync_check_interval = st.desyncInterval;
+            cfg.user_data_dir = st.userDataDir;
+            cfg.channel_index = r.channel_index;
+            cfg.room_name = r.name;
+
+            mkw::netplay::StopDiscovery();
+            if (!mkw::netplay::Initialize(cfg) || !mkw::netplay::BeginAsyncHandshake(nandRoot)) {
+                st.errorBanner = "No se pudo conectar a la sala seleccionada (puerto local ocupado o red no disponible).";
+                mkw::netplay::Shutdown();
+                wuhu_lobby::StartPassiveLobbyDiscovery(st);
+                break;
+            }
+            st.activeConfig = cfg;
+            st.remoteIp = r.ip;
+            if (r.channel_index < mkw::netplay::kChannelCount) {
+                st.selectedChannel = static_cast<int>(r.channel_index);
+                st.useCustomPorts = false;
+            }
+            st.inHandshake = true;
+            st.hostingHandshake = false;
+            st.errorBanner.clear();
+            st.connectingTitle = "Conectando a " + (r.name.empty() ? r.ip : r.name) + "...";
+            st.connectingDetail = "Host " + r.ip + ":" + std::to_string(r.host_port);
+            break;
+        }
+        case wuhu_lobby::LobbyAction::JoinDirectIp: {
+            const uint32_t ch = static_cast<uint32_t>(
+                std::clamp(st.selectedChannel, 0, static_cast<int>(mkw::netplay::kChannelCount) - 1));
+            const uint16_t localPort = st.useCustomPorts
+                                           ? static_cast<uint16_t>(std::clamp(st.customLocalPort, 1, 65535))
+                                           : mkw::netplay::ChannelClientPort(ch);
+            const uint16_t peerPort = st.useCustomPorts
+                                          ? static_cast<uint16_t>(std::clamp(st.customPeerPort, 1, 65535))
+                                          : mkw::netplay::ChannelHostPort(ch);
+            mkw::netplay::Config cfg{};
+            cfg.role = mkw::netplay::Role::Client;
+            cfg.deterministic_clock = true;
+            cfg.local_player_index = 1;
+            cfg.player_count = static_cast<uint8_t>(std::clamp(st.playerCount, 2, 4));
+            cfg.peer_host = st.remoteIp;
+            cfg.local_port = localPort;
+            cfg.peer_port = peerPort;
+            cfg.input_delay_frames = static_cast<uint32_t>(std::clamp(st.inputDelay, 1, 6));
+            cfg.desync_check_interval = st.desyncInterval;
+            cfg.user_data_dir = st.userDataDir;
+            cfg.channel_index = st.useCustomPorts ? static_cast<uint8_t>(0xFF) : static_cast<uint8_t>(ch);
+            cfg.room_name = st.roomName;
+
+            mkw::netplay::StopDiscovery();
+            if (!mkw::netplay::Initialize(cfg) || !mkw::netplay::BeginAsyncHandshake(nandRoot)) {
+                st.errorBanner = "No se pudo iniciar la conexion directa a " + st.remoteIp + ".";
+                mkw::netplay::Shutdown();
+                wuhu_lobby::StartPassiveLobbyDiscovery(st);
+                break;
+            }
+            st.activeConfig = cfg;
+            st.inHandshake = true;
+            st.hostingHandshake = false;
+            st.errorBanner.clear();
+            st.connectingTitle = "Conectando a " + st.remoteIp + "...";
+            st.connectingDetail = "Puerto remoto :" + std::to_string(peerPort) +
+                                  "  |  Puerto local :" + std::to_string(localPort);
+            break;
+        }
+        case wuhu_lobby::LobbyAction::CancelHandshake:
+            mkw::netplay::CancelAsyncHandshake();
+            mkw::netplay::StopDiscovery();
+            mkw::netplay::Shutdown();
+            st.inHandshake = false;
+            st.hostingHandshake = false;
+            wuhu_lobby::StartPassiveLobbyDiscovery(st);
+            break;
+        }
+
+        // 4. Poll async handshake progress while connecting/syncing
+        if (running && st.inHandshake) {
+            const mkw::netplay::HandshakeStatus hs = mkw::netplay::GetHandshakeStatus();
+            if (hs.stage == mkw::netplay::HandshakeStage::Ready) {
+                if (st.hostingHandshake) {
+                    mkw::netplay::SetDiscoveryRoomState(mkw::netplay::RoomState::InMatch,
+                                                        st.activeConfig.player_count);
+                } else {
+                    mkw::netplay::StopDiscovery();
+                }
+                SaveNetplayConfigFields(st.roomName, st.selectedChannel, st.showLobby,
+                                        st.activeConfig.peer_host,
+                                        static_cast<int>(st.activeConfig.local_port),
+                                        static_cast<int>(st.activeConfig.peer_port),
+                                        static_cast<int>(st.activeConfig.player_count),
+                                        static_cast<int>(st.activeConfig.input_delay_frames));
+                outConfig = st.activeConfig;
+                running = false;
+                bootGame = true;
+            } else if (hs.stage == mkw::netplay::HandshakeStage::Failed) {
+                st.errorBanner = hs.message.empty()
+                                     ? "Fallo el handshake o la sincronizacion NAND. Reintenta o cambia de canal."
+                                     : hs.message;
+                mkw::netplay::CancelAsyncHandshake();
+                mkw::netplay::StopDiscovery();
+                mkw::netplay::Shutdown();
+                st.inHandshake = false;
+                st.hostingHandshake = false;
+                wuhu_lobby::StartPassiveLobbyDiscovery(st);
+            } else if (hs.stage == mkw::netplay::HandshakeStage::Cancelled) {
+                st.inHandshake = false;
+                st.hostingHandshake = false;
+            }
+        }
+
+        if (running) {
+            const auto nextFrame = frameStart + std::chrono::milliseconds(16);
+            if (Clock::now() < nextFrame) {
+                std::this_thread::sleep_until(nextFrame);
+            }
+        }
+    }
+
+    // Quiesce Aurora's frame worker before clearing the VR overlay pointer and
+    // handing off to GxThread::Start().
+    aurora_quiesce_frame_worker();
+    aurora_imgui_set_stereo_overlay(nullptr, 0.0f);
+    if (mkw::vr::OpenXRIsRunning()) {
+        mkw::vr::OpenXRSetSettingsPanelOpen(false);
+    }
+    return bootGame;
+}
+
 void InitializeRuntimeSettings() noexcept {
+    if (ImGui::GetCurrentContext() != nullptr) {
+        ImGuiIO& io = ImGui::GetIO();
+        if (io.Fonts != nullptr && !io.Fonts->IsBuilt()) {
+            if (io.Fonts->Fonts.empty()) {
+                io.Fonts->AddFontDefault();
+            }
+            g_wuhuDesktopFont = TryAddWuhuFont(io.Fonts, 28.0f);
+        }
+    }
 #if defined(__ANDROID__)
     // ImGui_ImplSDL3_NewFrame would otherwise call SDL_SetCursor/SDL_HideCursor
     // (Java on Android) from the guest fiber that starts the next host frame.
@@ -2956,6 +5015,7 @@ void Draw() noexcept {
         DrawShaderCompilationStatus();
     }
     DrawFpsOverlay();
+    DrawNetplayPeerLostToast();
     DrawTopBar();
     DrawExitPrompt();
     controller_mapping_wizard::Draw();
