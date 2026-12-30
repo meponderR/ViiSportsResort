@@ -2856,7 +2856,8 @@ bool PngSkipWipeDraw(uint32_t obj, uint32_t task, bool scnMdl) noexcept {
         mkw::vr::WsrVRPngNoteVsCard();
     }
     const bool skip = wipe && mkw::vr::WsrVRPngFirstPersonActive();
-    {
+    static const bool s_pngOverlayLog = RuntimeConfigFile::DiagnosticsWsrShapeCensus();
+    if (s_pngOverlayLog) {
         static std::mutex s_mutex;
         static std::array<uint32_t, 32> s_obj{};
         static std::array<uint32_t, 32> s_count{};

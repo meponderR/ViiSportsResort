@@ -153,6 +153,8 @@ struct RuntimeUserConfig {
     std::optional<std::string> netplayRoomName;
     std::optional<uint32_t> netplayChannel;
     std::optional<bool> netplayShowLobby;
+    // Start the configured host/client connection from the lobby automatically (no click needed).
+    std::optional<bool> netplayAutoConnect;
     std::optional<uint32_t> netplayPartnerTvMode;
     std::optional<float> netplayPartnerTvOpacity;
     std::optional<float> netplayPartnerTvWidth;
@@ -1068,6 +1070,7 @@ inline RuntimeUserConfig ParseConfigDocument(const toml::value& document) {
         config.netplayChannel = *value;
     }
     config.netplayShowLobby = FindConfigValue<bool>(document, "netplay", "show_lobby");
+    config.netplayAutoConnect = FindConfigValue<bool>(document, "netplay", "auto_connect");
     if (auto value = FindConfigUint(document, "netplay", "partner_tv_mode"); value && *value <= 2) {
         config.netplayPartnerTvMode = *value;
     }
@@ -2121,6 +2124,10 @@ inline uint32_t NetplayChannel(uint32_t fallback = 0) {
 
 inline bool NetplayShowLobby(bool fallback = true) {
     return Get().netplayShowLobby.value_or(fallback);
+}
+
+inline bool NetplayAutoConnect(bool fallback = false) {
+    return Get().netplayAutoConnect.value_or(fallback);
 }
 
 // Partner TV / movable floating PiP screen settings under [netplay].

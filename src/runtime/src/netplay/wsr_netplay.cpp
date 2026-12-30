@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -52,6 +53,7 @@
 #include <unistd.h>
 #endif
 
+#include "hle/audio/ax_dsp.h"
 #include "memory.h"
 
 namespace mkw::netplay {
@@ -60,7 +62,10 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr uint32_t kRingSize = 1024;
-constexpr uint32_t kBundleFrames = 4;
+// Each InputBundle carries the last kBundleFrames local inputs. 8 frames (133 ms at 60 Hz)
+// tolerates short UDP loss bursts; anything older is retransmitted on demand when the peer
+// asks for it in the bundle header (WireHeader::reserved = oldest frame the sender still needs).
+constexpr uint32_t kBundleFrames = 8;
 constexpr size_t kMaxPacketSize = 2048;
 constexpr size_t kFileChunkSize = 1024;
 constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
@@ -70,6 +75,7 @@ constexpr auto kHandshakeTimeout = std::chrono::seconds(30);
 constexpr auto kHelloInterval = std::chrono::milliseconds(100);
 constexpr auto kRetransmitInterval = std::chrono::milliseconds(15);
 constexpr auto kStallWarnAfter = std::chrono::seconds(2);
+constexpr auto kPeerLostExitAfter = std::chrono::seconds(15);
 constexpr auto kChunkAckTimeout = std::chrono::milliseconds(500);
 constexpr auto kReadyInterval = std::chrono::milliseconds(500);
 constexpr auto kDiscoveryProbeInterval = std::chrono::milliseconds(800);
@@ -255,6 +261,8 @@ std::atomic<uint32_t> g_rttMs{0};
 std::atomic<int64_t> g_lastRemotePacketUs{0};
 std::atomic<uint32_t> g_lastPeerTsMs32{0};
 std::atomic<uint32_t> g_lastPeerTsRecvMs32{0};
+// Throttle for on-demand input bundle retransmissions (see HandleInputBundle).
+std::atomic<uint32_t> g_lastResendMs32{0};
 
 // Async cancellable handshake state
 std::atomic<bool> g_handshakeCancel{false};
@@ -378,6 +386,8 @@ void NoteRemotePacketReceived() noexcept {
 }
 
 NetPlayerInput g_localInput{};
+uint16_t g_latchedHold = 0;
+uint16_t g_latchedExtraButtons = 0;
 LocalVrSportState g_localVrSport{};
 std::array<NetPlayerInput, kMaxPlayers> g_activeInputs{};
 std::array<RingEntry, kRingSize> g_localRing{};
@@ -641,6 +651,91 @@ uint64_t ComputeMem1Hash() {
     return hash;
 }
 
+// Debug aid: WII_NETPLAY_HASH_DUMP=1 writes a per-16KiB FNV checksum table at every
+// desync-check frame (<user-data>/netplay_hash_<role>_<frame>.bin) so two peers' MEM1 can
+// be diffed chunk by chunk offline. Costs nothing unless the variable is set.
+void DumpMem1ChunkHashes(uint32_t frame) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("WII_NETPLAY_HASH_DUMP");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (!enabled) {
+        return;
+    }
+    constexpr uint32_t kBase = Memory::kMem1CachedBase;
+    constexpr size_t kSize = Memory::kMem1Size;
+    constexpr size_t kGxFifoOff = 0x007E9200u;
+    constexpr size_t kGxFifoEnd = 0x00869200u;
+    constexpr size_t kChunk = 16 * 1024;
+    uint8_t* ptr = Memory::Contains(kBase, kSize) ? Memory::GetPointer(kBase, kSize) : nullptr;
+    if (!ptr) {
+        return;
+    }
+    const auto buildChunkTable = [&](const uint8_t* mem) {
+        std::vector<uint32_t> table;
+        table.reserve(kSize / kChunk);
+        for (size_t off = 0; off < kSize; off += kChunk) {
+            const size_t len = std::min(kChunk, kSize - off);
+            uint64_t h = kFnvOffsetBasis;
+            if (off >= kGxFifoEnd || off + len <= kGxFifoOff) {
+                h = Fnv1aFast64(mem + off, len, h);
+            }
+            table.push_back(static_cast<uint32_t>(h ^ (h >> 32)));
+        }
+        return table;
+    };
+    std::string dir;
+    Role role = Role::Off;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        dir = g_config.user_data_dir;
+        role = g_config.role;
+    }
+    if (dir.empty()) {
+        dir = ".";
+    }
+    const char* roleName = role == Role::Host ? "host" : "client";
+    const auto writeTable = [&](const char* prefix, const std::vector<uint32_t>& data) {
+        char name[96];
+        std::snprintf(name, sizeof(name), "netplay_%s%s_%u.bin", prefix, roleName, frame);
+        std::ofstream out(std::filesystem::path(dir) / name, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(data.data()),
+                  static_cast<std::streamsize>(data.size() * sizeof(uint32_t)));
+    };
+    writeTable("hash_", buildChunkTable(ptr));
+    // WII_NETPLAY_VOLATILE_SCAN=1: second table a few ms later; chunks that differ between
+    // the two tables are mutated asynchronously by host worker threads (GX / audio DMA).
+    static const bool volatileScan = [] {
+        const char* v = std::getenv("WII_NETPLAY_VOLATILE_SCAN");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (volatileScan) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+        writeTable("hash2_", buildChunkTable(ptr));
+    }
+    // WII_NETPLAY_DUMP_FULL_FRAMES=300,330 also writes the full 24 MiB MEM1 for those frames.
+    const char* fullList = std::getenv("WII_NETPLAY_DUMP_FULL_FRAMES");
+    if (fullList != nullptr && fullList[0] != '\0') {
+        const char* p = fullList;
+        while (*p != '\0') {
+            char* end = nullptr;
+            const unsigned long wanted = std::strtoul(p, &end, 10);
+            if (end != p && wanted == frame) {
+                char fullName[96];
+                std::snprintf(fullName, sizeof(fullName), "netplay_mem1_%s_%u.bin",
+                              role == Role::Host ? "host" : "client", frame);
+                std::ofstream full(std::filesystem::path(dir) / fullName, std::ios::binary | std::ios::trunc);
+                full.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(kSize));
+                break;
+            }
+            if (end == p) {
+                break;
+            }
+            p = (*end == ',') ? end + 1 : end;
+        }
+    }
+}
+
 bool ResolvePeerAddress(const std::string& host, uint16_t port, sockaddr_in& out) {
     addrinfo hints{};
     hints.ai_family = AF_INET;
@@ -789,7 +884,7 @@ void WaitReadable(int milliseconds) {
 }
 
 bool SendPacketOnSocket(SocketHandle sock, const sockaddr_in& dest, PacketType type, uint32_t frame, uint64_t aux,
-                        const void* payload, size_t payloadSize) {
+                        const void* payload, size_t payloadSize, uint32_t reserved = 0) {
     if (sock == kInvalidSocket || sizeof(WireHeader) + payloadSize > kMaxPacketSize) {
         return false;
     }
@@ -799,6 +894,7 @@ bool SendPacketOnSocket(SocketHandle sock, const sockaddr_in& dest, PacketType t
     header.frame = frame;
     header.senderSlot = g_localIndex.load(std::memory_order_relaxed);
     header.rumbleMask = LocalRumbleMask();
+    header.reserved = reserved;
     header.aux = aux;
     std::memcpy(buffer.data(), &header, sizeof(header));
     if (payloadSize > 0 && payload != nullptr) {
@@ -811,9 +907,9 @@ bool SendPacketOnSocket(SocketHandle sock, const sockaddr_in& dest, PacketType t
 }
 
 bool SendLockstepPacketTo(const sockaddr_in& dest, PacketType type, uint32_t frame, uint64_t aux, const void* payload,
-                          size_t payloadSize) {
+                          size_t payloadSize, uint32_t reserved = 0) {
     std::lock_guard<std::mutex> lock(g_socketMutex);
-    return SendPacketOnSocket(g_socket, dest, type, frame, aux, payload, payloadSize);
+    return SendPacketOnSocket(g_socket, dest, type, frame, aux, payload, payloadSize, reserved);
 }
 
 bool SendRaw(const uint8_t* data, size_t length) {
@@ -834,7 +930,8 @@ bool SendRaw(const uint8_t* data, size_t length) {
     return sent == static_cast<int>(length);
 }
 
-bool SendPacket(PacketType type, uint32_t frame, uint64_t aux, const void* payload, size_t payloadSize) {
+bool SendPacket(PacketType type, uint32_t frame, uint64_t aux, const void* payload, size_t payloadSize,
+                uint32_t reserved = 0) {
     if (sizeof(WireHeader) + payloadSize > kMaxPacketSize) {
         return false;
     }
@@ -844,6 +941,7 @@ bool SendPacket(PacketType type, uint32_t frame, uint64_t aux, const void* paylo
     header.frame = frame;
     header.senderSlot = g_localIndex.load(std::memory_order_relaxed);
     header.rumbleMask = LocalRumbleMask();
+    header.reserved = reserved;
     header.aux = aux;
     std::memcpy(buffer.data(), &header, sizeof(header));
     if (payloadSize > 0 && payload != nullptr) {
@@ -1005,11 +1103,16 @@ bool RecvPacket(Packet& packet) {
     return false;
 }
 
+bool SendInputBundle(const std::array<NetPlayerInput, kBundleFrames>& entries, uint32_t count,
+                     uint32_t latestFrame, uint32_t wantFrame);
+void ResendInputsFrom(uint32_t wantFrame);
+
 void HandleInputBundle(const Packet& packet) {
     if (packet.length < sizeof(WireHeader) + sizeof(uint32_t)) {
         return;
     }
     NoteRemotePacketReceived();
+    const uint32_t peerWantFrame = packet.header.reserved;
     if (packet.header.aux != 0) {
         const uint32_t nowMs = NowSteadyMs32();
         const uint32_t peerTs = static_cast<uint32_t>(packet.header.aux & 0xFFFFFFFFULL);
@@ -1052,6 +1155,42 @@ void HandleInputBundle(const Packet& packet) {
         const bool rumble = ((packet.header.rumbleMask >> senderSlot) & 1u) != 0;
         g_slotRumble[senderSlot].store(rumble, std::memory_order_relaxed);
     }
+    // The peer told us which frame it is still waiting for. If a burst of UDP loss moved
+    // our sliding bundle window past that frame, send a targeted bundle starting there from
+    // our local ring so the lockstep never deadlocks permanently on a lost packet.
+    if (peerWantFrame != 0) {
+        ResendInputsFrom(peerWantFrame);
+    }
+}
+
+void ResendInputsFrom(uint32_t wantFrame) {
+    std::array<NetPlayerInput, kBundleFrames> entries{};
+    uint32_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_config.role == Role::Off) {
+            return;
+        }
+        for (uint32_t i = 0; i < kBundleFrames; ++i) {
+            NetPlayerInput entry{};
+            if (!RingFind(g_localRing, wantFrame + i, entry)) {
+                break;
+            }
+            entries[count++] = entry;
+        }
+    }
+    if (count == 0) {
+        return;
+    }
+    // Throttle: repeated requests while the retransmission is in flight must not
+    // turn into a packet storm. InputBundle is retransmitted every ~15 ms while stalled.
+    const uint32_t nowMs = NowSteadyMs32();
+    const uint32_t lastMs = g_lastResendMs32.load(std::memory_order_relaxed);
+    if (lastMs != 0 && static_cast<uint32_t>(nowMs - lastMs) < 10u) {
+        return;
+    }
+    g_lastResendMs32.store(nowMs, std::memory_order_relaxed);
+    SendInputBundle(entries, count, entries[count - 1].frame, 0);
 }
 
 void PollSocket() {
@@ -1081,7 +1220,8 @@ bool RemoteHasFrame(uint32_t frame) {
 }
 
 bool SendInputBundle(const std::array<NetPlayerInput, kBundleFrames>& entries, uint32_t count,
-                     uint32_t latestFrame) {
+                     uint32_t latestFrame, uint32_t wantFrame) {
+    count = std::min<uint32_t>(count, kBundleFrames);
     std::vector<uint8_t> payload(sizeof(uint32_t) + count * sizeof(NetPlayerInput));
     std::memcpy(payload.data(), &count, sizeof(count));
     for (uint32_t i = 0; i < count; ++i) {
@@ -1102,7 +1242,7 @@ bool SendInputBundle(const std::array<NetPlayerInput, kBundleFrames>& entries, u
         }
     }
     const uint64_t aux = (static_cast<uint64_t>(echoedTs) << 32) | static_cast<uint64_t>(nowMs);
-    return SendPacket(PacketType::InputBundle, latestFrame, aux, payload.data(), payload.size());
+    return SendPacket(PacketType::InputBundle, latestFrame, aux, payload.data(), payload.size(), wantFrame);
 }
 
 constexpr uint32_t kSyncFileCount = 3u;
@@ -1395,18 +1535,22 @@ bool HostHandshake(const std::array<SyncFile, kSyncFileCount>& files, bool waitI
                                        "Version mismatch between peers");
                     return false;
                 }
+                // Low bits 0..2: host files the client must receive (missing or different on the client).
+                // Bits 8..10: host has no such file but the client does -> the client deletes its local
+                // copy so both peers boot from the exact same NAND state. An old save/RFL_DB on one
+                // side only used to start a permanent desync right after the handshake.
                 needsMask = 0;
-                if (files[0].exists &&
-                    (clientHello.settingHash != files[0].hash || clientHello.settingSize != files[0].size)) {
-                    needsMask |= 1u << 0;
-                }
-                if (files[1].exists && (clientHello.rflHash != files[1].hash ||
-                                        clientHello.rflSize != files[1].size)) {
-                    needsMask |= 1u << 1;
-                }
-                if (files[2].exists && (clientHello.saveHash != files[2].hash ||
-                                        clientHello.saveSize != files[2].size)) {
-                    needsMask |= 1u << 2;
+                const bool hostHas[3] = {files[0].exists, files[1].exists, files[2].exists};
+                const uint64_t clientHash[3] = {clientHello.settingHash, clientHello.rflHash, clientHello.saveHash};
+                const uint64_t clientSize[3] = {clientHello.settingSize, clientHello.rflSize, clientHello.saveSize};
+                for (uint32_t fileId = 0; fileId < kSyncFileCount; ++fileId) {
+                    if (hostHas[fileId]) {
+                        if (clientHash[fileId] != files[fileId].hash || clientSize[fileId] != files[fileId].size) {
+                            needsMask |= 1u << fileId;
+                        }
+                    } else if (clientSize[fileId] != 0 || clientHash[fileId] != 0) {
+                        needsMask |= 1u << (8u + fileId);
+                    }
                 }
                 if (clientHello.localIndex < kMaxPlayers) {
                     g_remoteSlot.store(static_cast<uint8_t>(clientHello.localIndex),
@@ -1415,8 +1559,9 @@ bool HostHandshake(const std::array<SyncFile, kSyncFileCount>& files, bool waitI
                 NoteRemotePacketReceived();
                 g_connected.store(true, std::memory_order_relaxed);
                 SendHelloPacket(PacketType::HelloAck, files, needsMask);
-                std::fprintf(stderr, "[netplay] client connected (player=%u); NAND sync mask=0x%x\n",
-                             clientHello.localIndex, needsMask);
+                std::fprintf(stderr,
+                             "[netplay] client connected (player=%u); NAND sync mask=0x%x (send=0x%x delete=0x%x)\n",
+                             clientHello.localIndex, needsMask, needsMask & 0xFFu, (needsMask >> 8) & 0xFFu);
                 std::fflush(stderr);
                 haveHello = true;
             }
@@ -1662,7 +1807,7 @@ struct CompletedFile {
     uint64_t size = 0;
 };
 
-bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
+bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files, bool waitIndefinitelyForPeer) {
     std::string peerHost;
     uint16_t peerPort = 0;
     {
@@ -1678,7 +1823,7 @@ bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
     bool helloSent = false;
     uint32_t needsMask = 0;
     bool haveAck = false;
-    while (Clock::now() < deadline && !haveAck) {
+    while ((waitIndefinitelyForPeer || Clock::now() < deadline) && !haveAck) {
         if (HandshakeCancelled()) {
             SetHandshakeStatus(HandshakeStage::Cancelled, 0, static_cast<int>(kSyncFileCount), 0.0f,
                                "Handshake cancelled");
@@ -1715,9 +1860,10 @@ bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
                 AdoptNegotiatedConfig(hostHello);
                 needsMask = hostHello.needsMask;
                 g_connected.store(true, std::memory_order_relaxed);
-                std::fprintf(stderr, "[netplay] host connected; adopting rtc=%llu players=%u delay=%u; NAND sync mask=0x%x\n",
+                std::fprintf(stderr, "[netplay] host connected; adopting rtc=%llu players=%u delay=%u; "
+                             "NAND sync mask=0x%x (recv=0x%x delete=0x%x)\n",
                              static_cast<unsigned long long>(hostHello.rtcEpochSeconds), hostHello.playerCount,
-                             hostHello.inputDelayFrames, needsMask);
+                             hostHello.inputDelayFrames, needsMask, needsMask & 0xFFu, (needsMask >> 8) & 0xFFu);
                 std::fflush(stderr);
                 haveAck = true;
             }
@@ -1732,9 +1878,32 @@ bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
                            "Timed out connecting to host");
         return false;
     }
+    const uint32_t recvMask = needsMask & 0xFFu;
+    const uint32_t deleteMask = (needsMask >> 8) & 0xFFu;
+    if (deleteMask != 0) {
+        for (uint32_t fileId = 0; fileId < kSyncFileCount; ++fileId) {
+            if ((deleteMask & (1u << fileId)) == 0) {
+                continue;
+            }
+            std::error_code ec;
+            const bool removed = std::filesystem::remove(files[fileId].hostPath, ec);
+            // The save banner is generated together with Sports2.dat; a stale banner from an
+            // earlier save would otherwise survive on the client while the host creates a new one.
+            if (fileId == 2) {
+                std::error_code bannerEc;
+                std::filesystem::remove(files[fileId].hostPath.parent_path() / "banner.bin", bannerEc);
+            }
+            std::fprintf(stderr, "[netplay] host has no %s; %s local copy so both NANDs match\n",
+                         files[fileId].name, removed ? "removed" : "left absent");
+            files[fileId].exists = false;
+            files[fileId].hash = 0;
+            files[fileId].size = 0;
+        }
+        std::fflush(stderr);
+    }
     std::vector<CompletedFile> completed;
     for (uint32_t fileId = 0; fileId < kSyncFileCount; ++fileId) {
-        if ((needsMask & (1u << fileId)) == 0) {
+        if ((recvMask & (1u << fileId)) == 0) {
             continue;
         }
         uint64_t hash = 0;
@@ -1753,7 +1922,7 @@ bool ClientHandshake(std::array<SyncFile, kSyncFileCount> files) {
     SetHandshakeStatus(HandshakeStage::SyncingFile, static_cast<int>(kSyncFileCount),
                        static_cast<int>(kSyncFileCount), 1.0f, "Waiting for host ready...");
     const auto readyDeadline = Clock::now() + kHandshakeTimeout;
-    while (Clock::now() < readyDeadline) {
+    while (waitIndefinitelyForPeer || Clock::now() < readyDeadline) {
         if (HandshakeCancelled()) {
             SetHandshakeStatus(HandshakeStage::Cancelled, static_cast<int>(kSyncFileCount),
                                static_cast<int>(kSyncFileCount), 1.0f, "Handshake cancelled");
@@ -2271,7 +2440,8 @@ bool PerformHandshakeInternal(const std::filesystem::path& nandRoot, bool waitIn
         return false;
     }
     const std::array<SyncFile, kSyncFileCount> files = MakeSyncFiles(nandRoot);
-    const bool ok = (role == Role::Host) ? HostHandshake(files, waitIndefinitelyForPeer) : ClientHandshake(files);
+    const bool ok = (role == Role::Host) ? HostHandshake(files, waitIndefinitelyForPeer)
+                                         : ClientHandshake(files, waitIndefinitelyForPeer);
     if (ok) {
         g_connected.store(true, std::memory_order_relaxed);
     } else if (!HandshakeCancelled()) {
@@ -2340,6 +2510,8 @@ bool Initialize(const Config& config) {
         }
         g_localInput = NetPlayerInput{};
         g_localInput.slot = g_config.local_player_index;
+        g_latchedHold = 0;
+        g_latchedExtraButtons = 0;
         g_localVrSport = LocalVrSportState{};
         for (uint32_t i = 0; i < kMaxPlayers; ++i) {
             g_activeInputs[i] = NeutralInput(0, i);
@@ -2511,6 +2683,11 @@ void AdvanceDeterministicFrame() {
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         NetPlayerInput snapshot = g_localInput;
+        // OR in any button taps that opened and closed between lockstep frames, then clear.
+        snapshot.hold = static_cast<uint16_t>(snapshot.hold | g_latchedHold);
+        snapshot.extra_buttons = static_cast<uint16_t>(snapshot.extra_buttons | g_latchedExtraButtons);
+        g_latchedHold = 0;
+        g_latchedExtraButtons = 0;
         snapshot.frame = fSend;
         snapshot.slot = static_cast<uint8_t>(localIndex);
         MergeVrSport(snapshot, g_localVrSport);
@@ -2536,8 +2713,9 @@ void AdvanceDeterministicFrame() {
         }
     }
     const bool socketOk = SocketValid();
+    const uint32_t wantFrame = (role != Role::Off && socketOk && frame >= delay) ? frame : 0u;
     if (role != Role::Off && socketOk) {
-        SendInputBundle(bundle, bundleCount, fSend);
+        SendInputBundle(bundle, bundleCount, fSend, wantFrame);
         PollSocket();
     }
     if (role != Role::Off && frame >= delay) {
@@ -2566,7 +2744,7 @@ void AdvanceDeterministicFrame() {
                     g_peerLost.store(true, std::memory_order_relaxed);
                 }
                 if (now - lastRetransmit >= kRetransmitInterval) {
-                    SendInputBundle(bundle, bundleCount, fSend);
+                    SendInputBundle(bundle, bundleCount, fSend, wantFrame);
                     lastRetransmit = now;
                 }
                 if (!warned && now - stallStart > kStallWarnAfter) {
@@ -2574,6 +2752,15 @@ void AdvanceDeterministicFrame() {
                                  frame);
                     std::fflush(stderr);
                     warned = true;
+                }
+                if (now - stallStart >= kPeerLostExitAfter) {
+                    // The other player is really gone (closed the game / lost the network for
+                    // 15 s even with on-demand retransmission). Closing cleanly beats freezing
+                    // this window (and the headset) forever with no way out.
+                    std::fprintf(stderr, "[netplay] peer lost for 15s while waiting for frame=%u; closing session\n",
+                                 frame);
+                    std::fflush(stderr);
+                    std::_Exit(0);
                 }
                 WaitReadable(5);
             }
@@ -2607,7 +2794,13 @@ void AdvanceDeterministicFrame() {
         }
     }
     if (desyncInterval > 0 && frame != 0 && (frame % desyncInterval) == 0) {
+        // The AX mix worker runs on its own thread and writes voice/FX state into MEM1.
+        // Join it before sampling so the hash does not race an in-flight audio frame.
+        // (GPU/frame-worker writes can still race the scan, so an occasional DESYNC log on
+        // an otherwise healthy session is diagnostic noise, not a gameplay divergence.)
+        AxDspHle::JoinMixWorker();
         const uint64_t hash = ComputeMem1Hash();
+        DumpMem1ChunkHashes(frame);
         if (role != Role::Off) {
             RecordLocalHash(frame, hash);
             SendPacket(PacketType::Hash, frame, hash, nullptr, 0);
@@ -2623,6 +2816,8 @@ void AdvanceDeterministicFrame() {
 
 void PublishLocalInput(const NetPlayerInput& input) noexcept {
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_latchedHold = static_cast<uint16_t>(g_latchedHold | input.hold);
+    g_latchedExtraButtons = static_cast<uint16_t>(g_latchedExtraButtons | input.extra_buttons);
     g_localInput = input;
     g_localInput.slot = g_localIndex.load(std::memory_order_relaxed);
 }

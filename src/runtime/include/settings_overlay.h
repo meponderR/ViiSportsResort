@@ -14,7 +14,11 @@ void InitializeRuntimeSettings() noexcept;
 // on the VR floating stereo panel. Returns true when the user chose Solo or
 // completed a Host/Client handshake so the game can boot; returns false when
 // the user closed the window or clicked Quit.
-bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::path& nandRoot);
+// With autoConnect and outConfig.role != Off, the configured Host/Client handshake
+// starts by itself right away (still shown on the lobby's waiting card and cancellable);
+// used by --netplay-host/--netplay-client and by [netplay] auto_connect = true.
+bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::path& nandRoot,
+                     bool autoConnect = false);
 // Draw the F10 settings bar before each Aurora present.
 void HandleEvents(const AuroraEvent* events) noexcept;
 void Draw() noexcept;

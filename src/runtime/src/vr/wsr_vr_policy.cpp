@@ -838,6 +838,11 @@ extern "C" void WsrSceneFaderDraw_8023bc78(CpuContext* ctx) {
             mkw::vr::g_blinkFaderAlpha.store(std::max(before, alpha), std::memory_order_relaxed);
             mkw::vr::g_blinkFaderAt.store(present, std::memory_order_release);
         }
+        if (scene >= 4) {
+            // In VR sports, composite/teleport fade darkens both eyes smoothly. Still drawing the
+            // guest's flat 2D fade quad onto hudScreen puts an opaque black box in the middle of the FOV.
+            return;
+        }
         if (white) {
             static std::atomic<uint32_t> s_logs{0};
             if (alpha != 0u && s_logs.fetch_add(1u) < 40u) {
@@ -903,6 +908,14 @@ void WsrVRObserveViewport(bool perspective, const float* vp) noexcept {
         constexpr float kFrameH = 456.0f;
         float l = vp[0], t = vp[1];
         float r = std::min(vp[0] + vp[2], kFrameW), b = std::min(vp[1] + vp[3], kFrameH);
+        const float clampedW = r - l;
+        const float clampedH = b - t;
+        // Netplay 2P split-screen panes (vertical 304x456 / widescreen 341x456, or horizontal 608x228)
+        // must never be excluded as PIP insets or offscreen bakes, otherwise the local eye loses its entire 3D world.
+        const bool netplay2p = mkw::netplay::IsNetplayEnabled() && mkw::netplay::PlayerCount() >= 2u;
+        const bool isSplitPane =
+            netplay2p && clampedW >= 200.0f && clampedH >= 200.0f &&
+            ((clampedW < 450.0f && clampedH >= 350.0f) || (clampedH < 300.0f && clampedW >= 400.0f));
         // Golf: only the 2D hole map (ortho viewport (432,168 145x250) in runs base_1797303020 / 303578).
         // The 59x80 (at (0..25,19) and (529,108)) and 120x80 (at (488,376)) insets are the wind and lie
         // gauges, which stay in the HUD; they set ortho projections in their viewports too, so the map is
@@ -931,18 +944,18 @@ void WsrVRObserveViewport(bool perspective, const float* vp) noexcept {
         // 20 % x 18 % of the view, floating over the court (user screenshots, run base_1797531832; still there in
         // run base_1797532933 after the wipe skip). The flat frame (and any texture copied from it) keeps it.
         // Wherever it starts, including (0,0): every real 3D view in this sport is the full 608x456 frame.
-        const bool pngSmall = insetScene == 11 && perspective && (r - l) <= 0.5f * kFrameW && (b - t) <= 0.5f * kFrameH;
+        const bool pngSmall = !isSplitPane && insetScene == 11 && perspective && (r - l) <= 0.5f * kFrameW && (b - t) <= 0.5f * kFrameH;
         // Run base_1797535000: the shapes stayed. That run's scene-11 viewports also include offscreen bakes at the
         // EFB origin, perspective (0,0 128x128) / (0,0 256x256) and orthographic (0,0 512x512), which the eyes
-        // replayed too. Any pass at (0,0) that is not the full 608x456 frame is left out, by its whole
-        // (unclamped) viewport.
-        const bool pngBake = insetScene == 11 && vp[0] < 1.0f && vp[1] < 1.0f && vp[2] >= 16.0f && vp[3] >= 16.0f &&
+        // replayed too. Any pass at (0,0) that is not the full 608x456 frame (and not a 2P split pane) is left out,
+        // by its whole (unclamped) viewport.
+        const bool pngBake = !isSplitPane && insetScene == 11 && vp[0] < 1.0f && vp[1] < 1.0f && vp[2] >= 16.0f && vp[3] >= 16.0f &&
                              !(vp[2] >= 600.0f && vp[3] >= 450.0f);
         // Frisbee Dog (scene 7) & Title/Game Select (scenes 2/3): exclude sub-frame PIP insets and (0,0)
-        // offscreen bakes, keeping the full 608x456 view and ignoring the 608x72 letterbox band at y >= 450.
+        // offscreen bakes, keeping the full 608x456 view, 2P split panes, and ignoring the 608x72 letterbox band at y >= 450.
         // Archery (scene 6): the 64x88 view at (446,60) is the wind arrow, which belongs to the HUD and stays.
         const bool arcWindArrow = insetScene == 6 && vp[0] >= 1.0f && vp[1] >= 1.0f && vp[2] <= 80.0f && vp[3] <= 100.0f;
-        const bool fldInset = !arcWindArrow && (insetScene == 6 || insetScene == 7 || insetScene == 8 || insetScene == 12 || IsVehScene(insetScene) || insetScene == 2 || insetScene == 3) && vp[2] >= 16.0f &&
+        const bool fldInset = !isSplitPane && !arcWindArrow && (insetScene == 6 || insetScene == 7 || insetScene == 8 || insetScene == 12 || IsVehScene(insetScene) || insetScene == 2 || insetScene == 3) && vp[2] >= 16.0f &&
                               vp[3] >= 16.0f && !(vp[2] >= 600.0f && vp[3] >= 450.0f) &&
                               !(vp[0] < 1.0f && vp[1] >= 450.0f);
         // Swordplay (user 2026-12-23: black and red shapes at the top right, as in Table Tennis). Its frames hold

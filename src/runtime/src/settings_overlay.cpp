@@ -5199,7 +5199,7 @@ void DrawLobbyVrPanel(LobbyState& st, double nowSec) {
 } // namespace wuhu_lobby
 } // namespace
 
-bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::path& nandRoot) {
+bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::path& nandRoot, bool autoConnect) {
     wuhu_lobby::EnsureBackdropTextureLoaded();
     wuhu_lobby::EnsureEmblemTextureLoaded();
     PushPartnerTvToAurora(/*forceOff=*/true);
@@ -5224,6 +5224,15 @@ bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::pat
     st.showLobby = g_netplayShowLobby;
     st.desyncInterval = outConfig.desync_check_interval;
     st.userDataDir = outConfig.user_data_dir;
+    // Auto-started connections (CLI --netplay-host/--netplay-client or [netplay] auto_connect)
+    // use the exact ports/IP from the config instead of the channel defaults.
+    const mkw::netplay::Role autoRole = autoConnect ? outConfig.role : mkw::netplay::Role::Off;
+    bool autoConnectPending = autoRole != mkw::netplay::Role::Off;
+    if (autoConnectPending) {
+        st.useCustomPorts = true;
+        st.customLocalPort = outConfig.local_port;
+        st.customPeerPort = outConfig.peer_port;
+    }
 
     wuhu_lobby::StartPassiveLobbyDiscovery(st);
     if (mkw::vr::OpenXRIsRunning()) {
@@ -5308,6 +5317,11 @@ bool RunPreBootLobby(mkw::netplay::Config& outConfig, const std::filesystem::pat
         }
 
         // 3. Process queued user action (once per frame, shared between Desktop & VR)
+        if (autoConnectPending && !st.inHandshake) {
+            st.pendingAction = autoRole == mkw::netplay::Role::Host ? wuhu_lobby::LobbyAction::Host
+                                                                    : wuhu_lobby::LobbyAction::JoinDirectIp;
+            autoConnectPending = false;
+        }
         const wuhu_lobby::LobbyAction action = std::exchange(st.pendingAction, wuhu_lobby::LobbyAction::None);
         switch (action) {
         case wuhu_lobby::LobbyAction::None:

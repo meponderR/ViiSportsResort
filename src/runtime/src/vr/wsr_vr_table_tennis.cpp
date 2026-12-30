@@ -146,6 +146,10 @@ void PngScanForBallBody(uint32_t scnMdlAddr) noexcept {
 }  // namespace
 
 void PingPongPostureCensus(uint32_t scnMdlAddr, uint32_t resMdl) noexcept {
+    static const bool s_enabled = RuntimeConfigFile::DiagnosticsWsrShapeCensus();
+    if (!s_enabled) {
+        return;
+    }
     if (!Memory::Contains(scnMdlAddr + 0x0Cu, 0x60u) || !Memory::Contains(scnMdlAddr + 0xCCu, 4u)) {
         return;
     }

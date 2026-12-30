@@ -38,9 +38,13 @@ $code = 0
 try {
     if (-not $NoBuild) {
         # Gradle 8.13 / AGP 8.13 need a JDK 17-21; the default JDK on this PC is 24.
-        $jbr = @("$env:ProgramFiles\Android\Android Studio\jbr", "$env:ProgramFiles\Android\Android Studio1\jbr") |
-            Where-Object { Test-Path (Join-Path $_ 'bin\java.exe') } | Select-Object -First 1
-        if (-not $jbr) { $code = 2; throw 'No Android Studio JBR (JDK 21) found' }
+        # Prefer known JDK 17-21 installs: the user's JAVA_HOME points at JDK 25 (Ghidra),
+        # which Gradle 8.13 cannot run on.
+        $jdkCandidates = @("$env:ProgramFiles\Android\Android Studio\jbr", "$env:ProgramFiles\Android\Android Studio1\jbr")
+        $jdkCandidates += @(Get-ChildItem "$env:ProgramFiles\Microsoft\jdk-21*", "$env:ProgramFiles\Eclipse Adoptium\jdk-21*" -Directory -ErrorAction SilentlyContinue | ForEach-Object FullName)
+        if ($env:JAVA_HOME -and (Test-Path (Join-Path $env:JAVA_HOME 'bin\java.exe'))) { $jdkCandidates += @($env:JAVA_HOME) }
+        $jbr = $jdkCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ 'bin\java.exe')) } | Select-Object -First 1
+        if (-not $jbr) { $code = 2; throw 'No JDK 21 found (Android Studio JBR, JAVA_HOME, or Program Files Microsoft/Eclipse Adoptium jdk-21*)' }
         $env:JAVA_HOME = $jbr
         $env:ANDROID_HOME = $sdk
         $sdkDir = $sdk.Replace('\', '\\').Replace(':', '\:')

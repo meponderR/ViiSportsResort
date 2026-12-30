@@ -2218,16 +2218,15 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
         stageSharedPair(draw);
         continue;
       }
-      // Pane-local HUD coordinates expand with the selected local player. Shared race/pause overlays
-      // retain their full-screen layout on the virtual screen. An orthographic draw whose bounds lie
-      // wholly inside the pane expands too, even under a full-display viewport: write_stereo_uniform
-      // then remaps its viewport-local NDC against the pane (make_hud_ndc_remap), so it fills the eye
-      // instead of staying squeezed in the pane. 1P never reaches here (multiplayer is false).
-      const bool playerLocal =
-          multiplayer &&
-          (stereo_replay::subview_contains(playerRegion, viewportRect) ||
-           (!layout.perspective && !layout.nativeEfbEffect && draw.screenRect &&
-            stereo_replay::subview_contains(playerRegion, *draw.screenRect)));
+      // Pane-local HUD coordinates expand only when the draw's *viewport* is genuinely confined
+      // to the selected local player's split pane. Full-display 2D ortho layouts (even if an
+      // individual glyph or banner quad happens to sit inside the left half) keep displayRegion
+      // so make_hud_ndc_remap stays identity instead of stretching half of a banner 2x wide.
+      const bool viewportInPlayer =
+          stereo_replay::subview_contains(playerRegion, viewportRect) &&
+          (viewportRect.width < static_cast<float>(displayRegion.width) * 0.8f ||
+           viewportRect.height < static_cast<float>(displayRegion.height) * 0.8f);
+      const bool playerLocal = multiplayer && viewportInPlayer;
       const ClipRect uniformRegion = playerLocal ? ClipRect{int32_t(playerRegion.left), int32_t(playerRegion.top),
                                                             int32_t(playerRegion.width), int32_t(playerRegion.height)}
                                                  : displayRegion;

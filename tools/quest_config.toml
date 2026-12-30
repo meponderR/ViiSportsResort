@@ -8,7 +8,12 @@ dvd_root = "DATA"
 [video]
 graphics_api = "vulkan"
 gx_thread = true
-gx_overlap_frames = false
+# Rendimiento (equivale al boton "Modo Fluido VR"): solapa el GXDrawDone con el frame
+# anterior y usa vertex input nativo/cache de geometria para sostener el lockstep 2P.
+gx_overlap_frames = true
+deindex_vertices = true
+geometry_cache_mb = 32
+native_vertex_input = true
 widescreen = true
 force_aspect = true
 
@@ -22,30 +27,29 @@ object_culling = false
 controller_mode = "gamepad"
 # Quest: controllers only (user, 2026-12-16: "Disable hand tracking for now").
 hand_tracking = false
+# Quest: 0.85 = 85% de resolucion recomendada (menos carga de GPU en partida 2P).
+render_scale = 0.85
+antialiasing = false
 # Quest: fixed foveated rendering of the immersive eyes (off by default). Needs a restart from "off".
 foveation = "medium"
 refresh_rate = 72
 performance_level = "boost"
 
+[netplay]
+# Quest = Host / Jugador 1 (VR). El PC se conecta como cliente / Jugador 2.
+role = "host"
+local_port = 27900
+peer_port = 27901
+player_index = 0
+player_count = 2
+input_delay_frames = 2
+desync_check_interval = 300
+channel = 1
+room_name = "Cabina Quest"
+show_lobby = true
+# Entra solo al lobby como anfitrion y espera al cliente (tarjeta "Conectando..." cancelable).
+auto_connect = true
+
 [diagnostics]
 openxr_logging = true
 wsr_shape_census = false
-
-[netplay]
-# Lockstep netplay over UDP (PCVR<->PCVR, Quest<->Quest, PCVR<->Quest). Both
-# peers must run the same game build and mirror each other's ports:
-#   Quest 1 (host):   role = "host"   (player 0, listens on local_port 27888)
-#   Quest 2 or PC:    role = "client", peer_host = "<HOST_IP>"
-#                     (player 1; mirror the ports: local 27889, peer 27888)
-# "off" (the default) is ordinary single-player. Note: the command-line
-# --netplay-host / --netplay-client <ip> options override this section.
-role = "off"
-peer_host = "127.0.0.1"
-local_port = 27888
-peer_port = 27889
-player_index = 0
-player_count = 2
-# input_delay_frames: lockstep input delay in frames (2 suits LAN/Tailscale).
-input_delay_frames = 2
-# desync_check_interval: compare the RAM checksum every N frames (0 = off).
-desync_check_interval = 120

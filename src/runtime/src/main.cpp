@@ -1568,6 +1568,7 @@ int RuntimeMain(int argc, char** argv) {
         bool cliForceLobby = false;
         bool cliNoLobby = false;
         bool cliNoVr = false;
+        bool cliForceVr = false;
         bool sawNetplayHost = false;
         bool sawNetplayClient = false;
         std::optional<mkw::netplay::Role> cliNetplayRole;
@@ -1613,6 +1614,8 @@ int RuntimeMain(int argc, char** argv) {
                 cliNoLobby = true;
             } else if (arg == "--no-vr") {
                 cliNoVr = true;
+            } else if (arg == "--vr") {
+                cliForceVr = true;
             } else if (arg == "--deterministic") {
                 cliDeterministic = true;
             } else if (arg == "--netplay-host") {
@@ -1658,7 +1661,7 @@ int RuntimeMain(int argc, char** argv) {
                 cliUserData = RuntimeConfigFile::PathFromUtf8(requireValue());
             } else {
                 throw std::invalid_argument(std::string("Unknown command-line option '") + argv[i] +
-                                            "'; accepted options are --smoke-test, --lobby, --no-lobby, --no-vr, "
+                                            "'; accepted options are --smoke-test, --lobby, --no-lobby, --no-vr, --vr, "
                                             "--deterministic, --netplay-host, --netplay-client <ip>, "
                                             "--netplay-port <port>, --netplay-peer-port <port>, "
                                             "--player-index <0..3>, --players <1..4>, --input-delay <frames>, "
@@ -1670,6 +1673,9 @@ int RuntimeMain(int argc, char** argv) {
         }
         if (cliForceLobby && cliNoLobby) {
             throw std::invalid_argument("--lobby and --no-lobby are mutually exclusive.");
+        }
+        if (cliNoVr && cliForceVr) {
+            throw std::invalid_argument("--no-vr and --vr are mutually exclusive.");
         }
         RuntimeConfigFile::LogLoadedConfig();
         // Netplay / deterministic-clock configuration: Config.toml [netplay]
@@ -1714,10 +1720,32 @@ int RuntimeMain(int argc, char** argv) {
                 pendingNetplayConfig.user_data_dir = RuntimeConfigFile::PathToUtf8(*userDataOverride);
             }
         }
+        // The desktop second player (netplay client) must not open an OpenXR session: the
+        // headset is already busy with player 1, and on a PC with Virtual Desktop an XR
+        // runtime would otherwise grab the headset / show a VR window. A VR client on a
+        // second VR-ready PC can still opt in explicitly with --vr.
+#if !defined(__ANDROID__)
+        if (pendingNetplayConfig.role == mkw::netplay::Role::Client && !cliForceVr) {
+            if (!cliNoVr) {
+                RT_LOG(RT_TAG_RUNTIME) << "[netplay] client runs on desktop: OpenXR disabled automatically "
+                                          "(pass --vr to play the client in a headset on this PC)." << std::endl;
+            }
+            cliNoVr = true;
+        }
+#endif
+        const bool hasCliNetplay = sawNetplayHost || sawNetplayClient;
+        const bool configAutoConnect =
+            RuntimeConfigFile::NetplayAutoConnect(false) &&
+            pendingNetplayConfig.role != mkw::netplay::Role::Off;
+        // CLI --netplay-host/--netplay-client and [netplay] auto_connect run through the
+        // lobby's cancellable waiting card by default (no fatal timeout popups); --no-lobby
+        // keeps the old direct (retrying) handshake path for scripts.
         const bool runLobby =
             cliForceLobby ||
-            (!cliNoLobby && !sawNetplayHost && !sawNetplayClient && !cliDeterministic &&
-             RuntimeConfigFile::NetplayShowLobby(true));
+            (!cliNoLobby &&
+             (hasCliNetplay ||
+              (!cliDeterministic && (RuntimeConfigFile::NetplayShowLobby(true) || configAutoConnect))));
+        const bool lobbyAutoConnect = hasCliNetplay || configAutoConnect;
         if (RuntimeConfigFile::DiscordPresenceEnabled()) {
             DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), "Wii Sports Resort");
         }
@@ -1824,7 +1852,8 @@ int RuntimeMain(int argc, char** argv) {
                     : mkw::vr::OpenXRPrepareAurora(auroraConfig);
         if (openxrStartup == mkw::vr::OpenXRStartupResult::Unavailable) {
             if (cliNoVr) {
-                RT_LOG(RT_TAG_RUNTIME) << "OpenXR disabled via --no-vr; running on desktop." << std::endl;
+                RT_LOG(RT_TAG_RUNTIME) << "OpenXR disabled for this run (--no-vr or desktop netplay client); "
+                                          "running on desktop." << std::endl;
             } else {
                 const std::string error = mkw::vr::OpenXRLastError();
                 if (!g_smokeTest) {
@@ -1894,7 +1923,7 @@ int RuntimeMain(int argc, char** argv) {
             // pre-boot Wuhu Lobby (before GxThread::Start() spawns a producer).
             aurora_set_host_event_pump(false);
             const std::filesystem::path nandRoot = RuntimeNandPath::DiscoverNandRootPath();
-            if (!settings_overlay::RunPreBootLobby(pendingNetplayConfig, nandRoot)) {
+            if (!settings_overlay::RunPreBootLobby(pendingNetplayConfig, nandRoot, lobbyAutoConnect)) {
                 mkw::netplay::StopDiscovery();
                 WindowPlacementPersistence::Flush(true);
                 SteamInputLayout::Release();
@@ -1925,9 +1954,15 @@ int RuntimeMain(int argc, char** argv) {
                 // Discovering the NAND root creates the managed NAND and its
                 // setting.txt, which the handshake hashes and, if needed,
                 // streams from the host to the client before guest boot.
+                // A failed attempt (peer not there yet, timeout) is NOT fatal: keep
+                // waiting and retrying so a P2 client launched before the host settles
+                // simply connects when the host opens the room, without any error popup.
                 const std::filesystem::path nandRoot = RuntimeNandPath::DiscoverNandRootPath();
-                if (!mkw::netplay::PerformHandshakeAndSyncNand(nandRoot)) {
-                    throw std::runtime_error("[netplay] handshake / NAND sync failed; see [netplay] logs above.");
+                while (!mkw::netplay::PerformHandshakeAndSyncNand(nandRoot)) {
+                    const mkw::netplay::HandshakeStatus hs = mkw::netplay::GetHandshakeStatus();
+                    RT_LOG(RT_TAG_RUNTIME) << "[netplay] waiting for peer (" << hs.message
+                                           << "); retrying..." << std::endl;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
                 }
             }
         }
