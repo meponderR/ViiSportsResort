@@ -259,7 +259,8 @@ void WriteGuestStateLocked() {
         Memory::Write16(kViRenderHeightAddr, static_cast<uint16_t>(g_vi.renderHeight));
         Memory::Write16(kViXfbWidthAddr, static_cast<uint16_t>(g_vi.xfbWidth));
         Memory::Write16(kViXfbHeightAddr, static_cast<uint16_t>(g_vi.xfbHeight));
-        Memory::Write32(kViRetraceCountAddr, g_vi.retraceCount);
+        Memory::Write32(kViRetraceCountAddr,
+                        mkw::netplay::IsDeterministicClockActive() ? mkw::netplay::CurrentFrame() : g_vi.retraceCount);
         Memory::Write32(kViPreRetraceCallback, g_vi.preRetraceCallback);
         Memory::Write32(kViPostRetraceCallback, g_vi.postRetraceCallback);
         // Write PENDING frame buffer to guest memory so SDK code sees the queued value
@@ -309,6 +310,9 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
     // the virtual time base by exactly one frame, before any guest retrace
     // callback for this boundary runs. It sits after the re-entry guard so a
     // suppressed (re-entrant) call never counts as a frame.
+    // Deterministic lockstep: single authoritative virtual-frame clock (never stalls scene=0 boot).
+    // Wiimote Step() keys off CurrentFrame() instead of g_gxFrameCount so input capture/apply stays
+    // aligned to this exact clock regardless of CopyDisp timing.
     if (mkw::netplay::IsDeterministicClockActive()) {
         s_detScanlineStep.store(0u, std::memory_order_relaxed);
         mkw::netplay::AdvanceDeterministicFrame();
@@ -1042,7 +1046,7 @@ extern "C" void VIGetRetraceCount_HLE_800582d0(CpuContext* ctx)
     {
         std::lock_guard<std::mutex> lock(g_viMutex);
         EnsureInitializedLocked();
-        count = g_vi.retraceCount;
+        count = mkw::netplay::IsDeterministicClockActive() ? mkw::netplay::CurrentFrame() : g_vi.retraceCount;
     }
     ViSetR3(ctx, count);
     if (!mkw::netplay::IsDeterministicClockActive()) {
@@ -1079,7 +1083,15 @@ extern "C" void VIGetCurrentLine_HLE_800582e0(CpuContext* ctx)
             std::lock_guard<std::mutex> lock(g_viMutex);
             height = g_vi.renderHeight ? g_vi.renderHeight : 480;
         }
-        const uint32_t step = s_detScanlineStep.fetch_add(1u, std::memory_order_relaxed);
+        // Per-thread/frame scanline counter so host polls never perturb guest spin-waits.
+        thread_local uint32_t s_tlFrame = UINT32_MAX;
+        thread_local uint32_t s_tlStep = 0;
+        const uint32_t frame = mkw::netplay::CurrentFrame();
+        if (frame != s_tlFrame) {
+            s_tlFrame = frame;
+            s_tlStep = 0;
+        }
+        const uint32_t step = s_tlStep++;
         const uint32_t line = (step * 32u) % height;
         ViSetR3(ctx, line);
         return;

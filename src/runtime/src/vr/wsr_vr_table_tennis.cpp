@@ -1168,6 +1168,14 @@ int WsrVRPngRacketBallTest(uint32_t ctl, uint32_t prevBall, uint32_t curBall, ui
                         g_png.hitSpeedMps = pSpeed;
                     }
                 }
+                if (!isOppCtl) {
+                    // Safe VR hit-stop feel: crisp local right-hand haptic pulse scaled by contact speed.
+                    const float amp = swing ? (0.35f + 0.50f * std::clamp(pSpeed / 6.0f, 0.0f, 1.0f)) : 0.22f;
+                    const int64_t durNs = swing
+                        ? static_cast<int64_t>((20.0f + 20.0f * std::clamp(pSpeed / 6.0f, 0.0f, 1.0f)) * 1.0e6f)
+                        : 12'000'000LL;
+                    OpenXRQueueWiiRemoteHitPulse(1u, amp, durNs);
+                }
                 PngWriteVec3(outContact, contact);
                 PngWriteVec3(outNormal, gameSwing == 1u ? PngReadVec3(ctl + 0x1CCu) : ns);
                 PngWriteVec3(outRacketPos, ptc);

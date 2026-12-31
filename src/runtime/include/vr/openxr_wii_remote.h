@@ -78,6 +78,15 @@ bool OpenXRReadWiiRemote(OpenXRWiiRemoteSample& sample) noexcept;
 // only called for the local slot; remote-slot rumble reaches the headset
 // through OpenXRWiiRemoteRumbleRequested() instead.
 void OpenXRSetWiiRemoteRumble(bool active) noexcept;
+// Local one-shot contact haptic pulse (hand: 0 left, 1 right; amplitude 0..1).
+// Used by 6DoF sports (e.g. Table Tennis paddle contact) as a safe hit-stop feel.
+struct OpenXRHapticPulse {
+    uint32_t hand = 1;
+    float amplitude = 0.0f;
+    int64_t duration_ns = 0;
+};
+void OpenXRQueueWiiRemoteHitPulse(uint32_t hand, float amplitude, int64_t duration_ns) noexcept;
+bool OpenXRConsumeWiiRemoteHitPulse(OpenXRHapticPulse& out) noexcept;
 
 // XR side.
 void OpenXRPublishWiiRemote(uint32_t sdl_joystick_id, const OpenXRWiiRemoteSample& sample) noexcept;

@@ -3,6 +3,7 @@
 #include "ppc_runtime.h"
 #include "runtime_log.h"
 #include "os_internal.h"
+#include "netplay/wsr_netplay.h"
 
 #include <cstdint>
 #include <iostream>
@@ -29,14 +30,18 @@ void ReadTimeBaseRegisters(uint32_t& outHi, uint32_t& outLo)
 namespace OsHleInternal {
 uint64_t ReadSystemTime()
 {
+    const uint32_t baseHi = ::Memory::Read32(0x800030D8u);
+    const uint32_t baseLo = ::Memory::Read32(0x800030DCu);
+    const uint64_t base = (static_cast<uint64_t>(baseHi) << 32) | baseLo;
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        // Host alarm/scheduler reads must not consume the guest's sub-tick sequence.
+        return base + mkw::netplay::GetVirtualTimeBaseTicks();
+    }
     uint32_t hi1 = 0;
     uint32_t lo = 0;
     ReadTimeBaseRegisters(hi1, lo);
 
     const uint64_t timeBase = (static_cast<uint64_t>(hi1) << 32) | lo;
-    const uint32_t baseHi = ::Memory::Read32(0x800030D8u);
-    const uint32_t baseLo = ::Memory::Read32(0x800030DCu);
-    const uint64_t base = (static_cast<uint64_t>(baseHi) << 32) | baseLo;
     return base + timeBase;
 }
 } // namespace OsHleInternal

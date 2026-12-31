@@ -560,7 +560,10 @@ HostInput ReadHost() {
             SDL_GetGamepadSensorData(pad, SDL_SENSOR_GYRO, gyro, 3) &&
             std::isfinite(gyro[0]) && std::isfinite(gyro[1]) && std::isfinite(gyro[2]) &&
             std::max({std::fabs(gyro[0]), std::fabs(gyro[1]), std::fabs(gyro[2])}) < 30.0f) {
-            const auto deadzone = [](float value) { return std::fabs(value) < 0.025f ? 0.0 : static_cast<double>(value); };
+            const auto deadzone = [](float value) {
+                const float mag = std::fabs(value);
+                return mag < 0.025f ? 0.0 : static_cast<double>(std::copysign(mag - 0.025f, value));
+            };
             in.gyro = {deadzone(gyro[0]), deadzone(gyro[1]), deadzone(gyro[2])};
         }
         if (SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL)) {
@@ -1139,7 +1142,10 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
         // (Golf: the gyro must match the virtual club orientation, not the raw controller's body frame.)
         gyro = AngularVelocity(r.prevR, targetR, dt);
     } else if (angularValid) {
-        const auto deadzone = [](float v) { return std::fabs(v) < 0.02f ? 0.0 : static_cast<double>(v); };
+        const auto deadzone = [](float v) {
+            const float mag = std::fabs(v);
+            return mag < 0.02f ? 0.0 : static_cast<double>(std::copysign(mag - 0.02f, v));
+        };
         gyro = {deadzone(xr.angular_velocity[0]), deadzone(xr.angular_velocity[1]),
                 deadzone(xr.angular_velocity[2])};
     } else if (xr.orientation_valid) {
@@ -1217,12 +1223,21 @@ uint32_t StepOpenXR(uint32_t maxSamples, const mkw::vr::OpenXRWiiRemoteSample& x
         posY = 0.0;
     }
 
+    const Vec3 prevGyro = r.prevGyro;
     std::array<Sample, 16> gen{};
     for (uint32_t i = 0; i < n; ++i) {
+        // Trapezoid/linear ramp across sub-samples removes the 200 Hz staircase while keeping
+        // identical deterministic output on both netplay peers (no extra latency).
+        const double alpha = static_cast<double>(i + 1u) / static_cast<double>(n);
+        const Vec3 stepGyro{
+            prevGyro.x + (gyro.x - prevGyro.x) * alpha,
+            prevGyro.y + (gyro.y - prevGyro.y) * alpha,
+            prevGyro.z + (gyro.z - prevGyro.z) * alpha,
+        };
         Sample s;
         s.hold = hold;
         s.R = golfR;
-        s.gyro = gyro;
+        s.gyro = stepGyro;
         s.acc = acc;
         s.dt = sdt;
         s.posX = posX;
@@ -1626,8 +1641,11 @@ uint32_t Step(uint32_t maxSamples, uint32_t chan) {
     // Lockstep pipeline not filled yet (first input_delay_frames): BOTH local and
     // remote slots MUST step the exact same neutral sample through StepOpenXR so
     // Host and Client stay bit-identical from frame 0.
-    const mkw::vr::OpenXRWiiRemoteSample neutral{};
-    return StepOpenXR(maxSamples, neutral, dt, chan);
+    mkw::vr::OpenXRWiiRemoteSample neutral{};
+    neutral.acc = {0.0f, -1.0f, 0.0f};
+    neutral.nunchuk_acc = {0.0f, -1.0f, 0.0f};
+    neutral.horizon = {1.0f, 0.0f};
+    return StepOpenXR(maxSamples, neutral, dt, chan, /*preservePublishedPose=*/true);
 }
 
 // ------------------------------------------------------------------------------------------------ public hooks
@@ -1829,9 +1847,12 @@ extern "C" int32_t KPADReadEx_HLE(uint32_t chan, uint32_t buf, uint32_t len, uin
             // Several readers poll KPAD every frame (EGG::CoreController at 0x801C4728 and the game's own
             // controller at 0x802412F8, each with its own buffer). Advance the remote once per frame and hand every
             // reader the same samples; button edges are tracked per reader buffer so each one sees the press.
-            if (CurrentRemote().recentCount == 0 || CurrentRemote().stepFrame != g_gxFrameCount) {
+            const int stepKey = mkw::netplay::IsDeterministicClockActive()
+                                    ? static_cast<int>(mkw::netplay::CurrentFrame())
+                                    : g_gxFrameCount;
+            if (CurrentRemote().recentCount == 0 || CurrentRemote().stepFrame != stepKey) {
                 Step(16, chan);
-                CurrentRemote().stepFrame = g_gxFrameCount;
+                CurrentRemote().stepFrame = stepKey;
                 ++CurrentRemote().batch;
             }
             if (CurrentRemote().readerBatch[buf] == CurrentRemote().batch) {

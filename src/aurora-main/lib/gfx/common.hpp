@@ -414,6 +414,7 @@ void seal_frame(SealedFrame& out) noexcept;
 // Retained replay owns CPU transform endpoints and reserved eye-uniform ranges.
 // Call with the renderer mutex held: a mid-frame EFB submission invalidates it.
 bool has_late_stereo_replay(const SealedFrame& frame) noexcept;
+uint64_t late_stereo_generation(const SealedFrame& frame) noexcept;
 bool prepare_late_stereo_replay(SealedFrame& frame, wgpu::CommandEncoder& cmd, const StereoReplayFrame& stereoFrame,
                                 float weight);
 

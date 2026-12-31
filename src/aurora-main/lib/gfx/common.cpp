@@ -145,7 +145,7 @@ wgpu::Buffer g_vertexBuffer;
 wgpu::Buffer g_uniformBuffer;
 wgpu::Buffer g_indexBuffer;
 wgpu::Buffer g_storageBuffer;
-constexpr size_t FrameSlotCount = 3;
+constexpr size_t FrameSlotCount = 5;
 static std::array<wgpu::Buffer, FrameSlotCount> g_stagingBuffers;
 static size_t currentStagingBuffer = 0;
 static StagingMapState s_mappingState;
@@ -3192,6 +3192,12 @@ bool has_late_stereo_replay(const SealedFrame& frame) noexcept {
          !data.uniforms.empty();
 }
 
+uint64_t late_stereo_generation(const SealedFrame& frame) noexcept {
+  const auto& data = frame.data().stereo;
+  const uint64_t current = g_replayBufferGeneration.load(std::memory_order_acquire);
+  return (data.generation != 0 && data.generation == current) ? data.generation : 0;
+}
+
 bool prepare_late_stereo_replay(SealedFrame& frame, wgpu::CommandEncoder& cmd, const StereoReplayFrame& stereoFrame,
                                 float weight) {
   if (!has_late_stereo_replay(frame))
@@ -3980,7 +3986,7 @@ struct GpuTimingSlot {
 std::atomic<bool> g_gpuTimingEnabled{false};
 std::array<GpuTimingSlot, kGpuTimingSlots> g_gpuTimingSlots;
 uint32_t g_gpuTimingNextSlot = 0;
-int32_t g_gpuTimingCurrent = -1;
+thread_local int32_t g_gpuTimingCurrent = -1;
 bool g_gpuTimingReady = false;
 // Guards the totals below and every slot's reading/mapped flags: the map callback may run on
 // whichever thread processes Dawn's events.

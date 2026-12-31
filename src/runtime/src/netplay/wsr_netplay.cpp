@@ -2646,13 +2646,19 @@ uint64_t GetVirtualTimeBaseTicks() noexcept {
 }
 
 uint64_t GetVirtualTimeBaseTicksWithSubTick() noexcept {
-    // Advance deterministically on every guest mftb/OSGetTick read within the
-    // current frame (clamped below 1 frame) so OSGetTick()-seeded loops like
-    // RFL::iUpdateMiddleDBRandom_ generate unique, bit-identical values on both
-    // peers instead of spinning forever on a frozen tick.
+    // Advance deterministically per thread/frame so host-side polls never perturb the guest
+    // thread's subtick sequence (e.g. RFL::iUpdateMiddleDBRandom_).
+    thread_local uint32_t s_tlFrame = UINT32_MAX;
+    thread_local uint64_t s_tlSub = 0;
+    const uint32_t frame = g_frame.load(std::memory_order_relaxed);
+    if (frame != s_tlFrame) {
+        s_tlFrame = frame;
+        s_tlSub = 0;
+    }
     const uint64_t base = g_virtualTicks.load(std::memory_order_relaxed);
     const uint64_t cap = std::max<uint64_t>(1u, TicksPerFrame() - 1u);
-    const uint64_t sub = g_virtualSubTicks.fetch_add(37u, std::memory_order_relaxed) % cap;
+    const uint64_t sub = s_tlSub % cap;
+    s_tlSub += 37u;
     return base + sub;
 }
 

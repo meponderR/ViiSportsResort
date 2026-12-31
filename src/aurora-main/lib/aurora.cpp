@@ -2724,12 +2724,16 @@ gfx::StereoReplayFrame interpolated_stereo_frame(const AuroraStereoFrame& input,
 
 void run_retained_stereo_frame(gfx::SealedFrame& sealedFrame) noexcept {
   const uint64_t wake = std::exchange(g_pendingImageWakeNs, 0);
-  const uint64_t lockRequested = steady_now_ns();
-  std::lock_guard gpuLock(g_rendererGpuMutex);
-  const uint64_t locked = steady_now_ns();
+  const uint64_t started = steady_now_ns();
   if (!gx::stereo_frame_interpolation_active() || !gfx::has_late_stereo_replay(sealedFrame))
     return;
-  const auto input = request_stereo_frame(g_retainedStereo.logicalFrame, g_retainedStereo.contentTag);
+  const uint64_t generation = gfx::late_stereo_generation(sealedFrame);
+  if (generation == 0)
+    return;
+  // g_retainedStereo and sealedFrame are worker-owned; avoid holding g_rendererGpuMutex across
+  // encode+submit so the GX thread never starves during 72/80/90 Hz retained eye replays.
+  const auto retained = g_retainedStereo;
+  const auto input = request_stereo_frame(retained.logicalFrame, retained.contentTag);
   if (!input || input->mode != AURORA_STEREO_FRAME_IMMERSIVE_REPLAY)
     return;
   float weight;
@@ -2751,16 +2755,23 @@ void run_retained_stereo_frame(gfx::SealedFrame& sealedFrame) noexcept {
     finish_immersive_eye(encoder, replay, eye);
   }
   const auto sink =
-      run_stereo_sink(encoder, input->frameToken, g_retainedStereo.logicalFrame, input->mode, &replay);
+      run_stereo_sink(encoder, input->frameToken, retained.logicalFrame, input->mode, &replay);
   gfx::gpu_timing_end_frame(encoder);
   const auto buffer = encoder.Finish();
-  std::lock_guard submitLock(g_queueSubmitMutex);
-  g_queue.Submit(1, &buffer);
-  if (sink && sink->submitted)
-    sink->submitted(sink->frame, sink->userdata);
+  const uint64_t locked = steady_now_ns();
+  {
+    std::lock_guard submitLock(g_queueSubmitMutex);
+    // If a staging split invalidated the sealed replay buffer while we encoded, discard cleanly
+    // instead of submitting stale uniforms; the compositor repeats the last good layer.
+    if (gfx::late_stereo_generation(sealedFrame) != generation)
+      return;
+    g_queue.Submit(1, &buffer);
+    if (sink && sink->submitted)
+      sink->submitted(sink->frame, sink->userdata);
+  }
   gfx::gpu_timing_after_submit();
   auto& timings = g_workerTimings;
-  const uint64_t lockWait = locked - lockRequested;
+  const uint64_t lockWait = locked - started;
   ++timings.images;
   timings.imagesLate += wake + lockWait > kWorkerLateNs;
   timings.imageWakeMaxNs = std::max(timings.imageWakeMaxNs, wake);
@@ -2902,7 +2913,7 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx, u
 // without the renderer GPU mutex while the producer records the next frame.
 // TEMP (Quest Golf performance, 2026-12-18): CPU ms of each encode step, logged every 300 frames.
 namespace encode_steps {
-enum Step { Native, Watch, Eyes, Composite, Snapshot, Sink, Finish, Submit, Count };
+enum Step { Native, Watch, Eyes, Composite, Snapshot, Sink, Finish, QueueSubmit, SinkCb, AfterSubmit, Count };
 inline std::array<uint64_t, Count> g_ns{};
 inline uint32_t g_frames = 0;
 inline std::chrono::steady_clock::time_point g_mark;
@@ -2916,9 +2927,9 @@ inline void frame_done() {
   if (++g_frames < 300u) return;
   const double k = 1e-6 / g_frames;
   Log.info("[encode-steps] ms/frame native={:.2f} watch={:.2f} eyes={:.2f} composite={:.2f} snapshot={:.2f} "
-           "sink={:.2f} finish={:.2f} submit={:.2f}",
+           "sink={:.2f} finish={:.2f} qsubmit={:.2f} sinkcb={:.2f} after={:.2f}",
            g_ns[Native] * k, g_ns[Watch] * k, g_ns[Eyes] * k, g_ns[Composite] * k, g_ns[Snapshot] * k, g_ns[Sink] * k,
-           g_ns[Finish] * k, g_ns[Submit] * k);
+           g_ns[Finish] * k, g_ns[QueueSubmit] * k, g_ns[SinkCb] * k, g_ns[AfterSubmit] * k);
   g_ns = {};
   g_frames = 0;
 }
@@ -2981,6 +2992,7 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
     {
       std::lock_guard submitLock(g_queueSubmitMutex);
       g_queue.Submit(1, &buffer);
+      if (measureSteps) encode_steps::add(encode_steps::QueueSubmit);
       // The native backend may enqueue follow-up work on Dawn's underlying
       // graphics queue. Keep it adjacent to this submission so presenter or
       // EFB work cannot interleave between the WebGPU copy and that handoff.
@@ -2992,7 +3004,7 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
         g_metalfxPendingOutput = nullptr;
       }
     }
-    if (measureSteps) encode_steps::add(encode_steps::Submit);
+    if (measureSteps) encode_steps::add(encode_steps::SinkCb);
   };
 
   // Ahead of every other ImGui pass of this frame: the ImGui backend keeps one projection uniform,
@@ -3209,7 +3221,7 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   gfx::gpu_timing_end_frame(encoder);
   submitEncodedSlot(encoder, pendingStereoSink ? &*pendingStereoSink : nullptr, true, true);
   gfx::gpu_timing_after_submit();
-  encode_steps::add(encode_steps::Submit);
+  encode_steps::add(encode_steps::AfterSubmit);
   if (immersiveReplay) {
     encode_steps::frame_done();
   }

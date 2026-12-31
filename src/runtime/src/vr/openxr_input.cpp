@@ -1210,8 +1210,11 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
     // Tracked hands, before anything reads the hands (the settings panel, the
     // game).
     const bool hand_tracking_on = RuntimeConfigFile::VrHandTracking();
+    // Sample hand/controller spaces at "now" (never extrapolated past the latest pose) so fast
+    // swings (e.g. Table Tennis) match where the hand actually was; keep head/floor at display_time.
+    const XrTime input_time = InputSampleTime(predicted_display_time);
     UpdateHandTrackers();
-    LocateHands(predicted_display_time, seat);
+    LocateHands(input_time, seat);
 #if MKW_BARE_HANDS
     // A bare hand (no controller in it: it drives simple_controller, or the
     // cameras track it): its pinch and menu gesture come from the runtime's
@@ -1242,7 +1245,6 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
     (void)hand_tracking_on;
 #endif
 
-    const XrTime input_time = InputSampleTime(predicted_display_time);
     const float dt_seconds =
         m_last_input_time != 0 && input_time > m_last_input_time
             ? static_cast<float>(input_time - m_last_input_time) * 1.0e-9f
@@ -1289,7 +1291,7 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
     }
 
     // The hands and the head in the seated frame, for the sports and the overlay.
-    UpdateDriving(predicted_display_time, seat, hands);
+    UpdateDriving(predicted_display_time, input_time, seat, hands);
 
 #if MKW_BARE_HANDS
     // A quick upward flick of a bare hand plays the remote's shake.
@@ -1568,7 +1570,7 @@ void OpenXRInput::ResetDriving() {
     OpenXRPublishDriving(m_driving);
 }
 
-void OpenXRInput::UpdateDriving(XrTime display_time, const driving::SeatFrame& seat,
+void OpenXRInput::UpdateDriving(XrTime display_time, XrTime hand_time, const driving::SeatFrame& seat,
                                 const std::array<wii_remote::HandInputs, kHands>& hands) {
     const FirstPersonAnchor anchor = MkwVRFirstPersonGetAnchor();
     if (!seat.valid || !anchor.valid || !anchor.cockpit) {
@@ -1619,7 +1621,7 @@ void OpenXRInput::UpdateDriving(XrTime display_time, const driving::SeatFrame& s
         std::array<float, 12> seat_from_grip = snapshot.hands[hand].seat_from_grip;
         if (m_grip_spaces[hand] != XR_NULL_HANDLE) {
             XrSpaceLocation location{XR_TYPE_SPACE_LOCATION};
-            if (XR_SUCCEEDED(xrLocateSpace(m_grip_spaces[hand], m_runtime->AppSpace(), display_time, &location)) &&
+            if (XR_SUCCEEDED(xrLocateSpace(m_grip_spaces[hand], m_runtime->AppSpace(), hand_time, &location)) &&
                 (location.locationFlags & kPoseValid) == kPoseValid) {
                 tracked = true;
                 const auto& pose = location.pose;
@@ -1632,7 +1634,7 @@ void OpenXRInput::UpdateDriving(XrTime display_time, const driving::SeatFrame& s
         std::array<float, 12> seat_from_aim = snapshot.hands[hand].seat_from_aim;
         if (m_aim_spaces[hand] != XR_NULL_HANDLE) {
             XrSpaceLocation aim_location{XR_TYPE_SPACE_LOCATION};
-            if (XR_SUCCEEDED(xrLocateSpace(m_aim_spaces[hand], m_runtime->AppSpace(), display_time, &aim_location)) &&
+            if (XR_SUCCEEDED(xrLocateSpace(m_aim_spaces[hand], m_runtime->AppSpace(), hand_time, &aim_location)) &&
                 (aim_location.locationFlags & kPoseValid) == kPoseValid) {
                 aim_valid = true;
                 const auto& pose = aim_location.pose;
@@ -1783,6 +1785,12 @@ void OpenXRInput::UpdateDriving(XrTime display_time, const driving::SeatFrame& s
 }
 
 void OpenXRInput::UpdateRumble() {
+    OpenXRHapticPulse pulse{};
+    if (OpenXRConsumeWiiRemoteHitPulse(pulse) && pulse.hand < kHandCount) {
+        ApplyHaptic(pulse.hand, pulse.amplitude, static_cast<XrDuration>(pulse.duration_ns));
+        m_haptics_active[pulse.hand] = true;
+        return;
+    }
     if (!OpenXRWiiRemoteRumbleRequested() || !OpenXRWiiRemoteOwnsGamepad(Relay().JoystickId())) {
         StopRumble();
         return;

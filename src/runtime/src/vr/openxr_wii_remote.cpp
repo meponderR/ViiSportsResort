@@ -45,6 +45,9 @@ std::atomic<OpenXRControllerMode> g_mode{OpenXRControllerMode::WiiRemote};
 // SDL_JoystickID of the virtual gamepad the samples belong to; 0 when none.
 std::atomic<uint32_t> g_joystick_id{0};
 std::atomic<bool> g_rumble{false};
+std::mutex g_hit_pulse_mutex;
+OpenXRHapticPulse g_hit_pulse{};
+bool g_hit_pulse_pending = false;
 
 } // namespace wii_remote_bridge
 
@@ -102,6 +105,27 @@ void OpenXRSetHostPointer(int phase, std::array<float, 2> position) noexcept {
 
 void OpenXRSetWiiRemoteRumble(bool active) noexcept {
     wii_remote_bridge::g_rumble.store(active, std::memory_order_relaxed);
+}
+
+void OpenXRQueueWiiRemoteHitPulse(uint32_t hand, float amplitude, int64_t duration_ns) noexcept {
+    if (hand >= 2u || duration_ns <= 0 || amplitude <= 0.0f) {
+        return;
+    }
+    std::lock_guard lock(wii_remote_bridge::g_hit_pulse_mutex);
+    if (!wii_remote_bridge::g_hit_pulse_pending || amplitude >= wii_remote_bridge::g_hit_pulse.amplitude) {
+        wii_remote_bridge::g_hit_pulse = {hand, std::clamp(amplitude, 0.0f, 1.0f), duration_ns};
+        wii_remote_bridge::g_hit_pulse_pending = true;
+    }
+}
+
+bool OpenXRConsumeWiiRemoteHitPulse(OpenXRHapticPulse& out) noexcept {
+    std::lock_guard lock(wii_remote_bridge::g_hit_pulse_mutex);
+    if (!wii_remote_bridge::g_hit_pulse_pending) {
+        return false;
+    }
+    out = wii_remote_bridge::g_hit_pulse;
+    wii_remote_bridge::g_hit_pulse_pending = false;
+    return true;
 }
 
 void OpenXRPublishWiiRemote(uint32_t sdl_joystick_id, const OpenXRWiiRemoteSample& sample) noexcept {

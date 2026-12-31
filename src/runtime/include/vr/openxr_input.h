@@ -154,7 +154,7 @@ private:
                               const settings_panel::Frame& frame);
     // Locates the hands and the head in the seated frame and publishes them
     // (openxr_driving.h).
-    void UpdateDriving(XrTime display_time, const driving::SeatFrame& seat,
+    void UpdateDriving(XrTime display_time, XrTime hand_time, const driving::SeatFrame& seat,
                        const std::array<wii_remote::HandInputs, kHands>& hands);
     void ResetDriving();
     // Tracked hands: the extension's functions at Create, the trackers as the
