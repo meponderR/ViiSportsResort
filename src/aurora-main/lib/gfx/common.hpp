@@ -377,6 +377,11 @@ void end_frame(const wgpu::CommandEncoder& cmd);
 void set_stereo_local_player_count(uint32_t count) noexcept;
 void set_stereo_local_player_index(uint32_t index) noexcept;
 void set_stereo_split_axis(uint32_t axis) noexcept;
+void note_stereo_replay_layout(uint32_t count, uint32_t index, uint32_t axis) noexcept;
+// True for a perspective draw outside the local split-screen player region (the
+// remote player's pane), which the stereo eyes would drop at replay time.
+bool skip_remote_split_draw(float vpLeft, float vpTop, float vpWidth, float vpHeight, float scLeft, float scTop,
+                            float scWidth, float scHeight, float fbWidth, float fbHeight) noexcept;
 // Normalized (l, t, w, h) rectangles of the displayed frame whose draws the per-eye replay skips.
 void set_stereo_excluded_subviews(const std::array<float, 16>& rects, uint32_t count) noexcept;
 // Prepares eye-specific uniform copies before unmapping the staging buffer.

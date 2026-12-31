@@ -2,6 +2,7 @@
 #include "runtime_log.h"
 #include "timebase_contract.h"
 #include "runtime_config.h"
+#include "netplay/wsr_netplay.h"
 #include "vr/wsr_vr_scene.h"
 #include <thread>
 #include <cstdlib>
@@ -168,6 +169,17 @@ extern "C" void GX__DrawDone_800350e0(CpuContext* ctx) {
     const uint64_t target = DrawDoneWaitTarget(fence);
     const bool overlapped = target != fence;
     if (target == 0u || GxThread::FenceDone(target)) {
+        NoteDrawDone(overlapped, 0.0);
+        GX__FinishInterruptHandler_80035460();
+        return;
+    }
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        // Lockstep determinism: do not park the guest thread on OSSleepTicks here. The
+        // idle/scheduler path would advance virtual frames and run other guest threads for a
+        // number of slices that depends on how fast the host GX thread drains, shifting NW4R
+        // heap layout and thread timing between peers (boot desync). Wait on the host thread
+        // for the same fence overlap mode waits for; guest-visible state stays identical.
+        GxThread::WaitFence(target);
         NoteDrawDone(overlapped, 0.0);
         GX__FinishInterruptHandler_80035460();
         return;

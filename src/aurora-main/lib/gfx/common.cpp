@@ -450,6 +450,32 @@ void set_stereo_local_player_index(uint32_t index) noexcept {
 
 void set_stereo_split_axis(uint32_t axis) noexcept { g_stereoSplitAxis = axis == 1 ? 1 : 0; }
 
+// Latest stereo replay layout from the GX thread's present record (the handoff
+// globals above are reset by seal_frame). The command processor uses this to
+// drop the remote split-screen pane before building uniforms, bind groups and
+// draw commands: the eyes already filter those draws out at replay time, and
+// on a Quest host their translation was a large share of the GX thread's work.
+static uint32_t g_stereoReplayPlayerCount = 1;
+static uint32_t g_stereoReplayPlayerIndex = 0;
+static uint32_t g_stereoReplaySplitAxis = 0;
+void note_stereo_replay_layout(uint32_t count, uint32_t index, uint32_t axis) noexcept {
+  g_stereoReplayPlayerCount = count >= 1 && count <= 4 ? count : 1;
+  g_stereoReplayPlayerIndex = index <= 3 ? index : 0;
+  g_stereoReplaySplitAxis = axis == 1 ? 1 : 0;
+}
+bool skip_remote_split_draw(float vpLeft, float vpTop, float vpWidth, float vpHeight, float scLeft, float scTop,
+                            float scWidth, float scHeight, float fbWidth, float fbHeight) noexcept {
+  if (g_stereoReplayPlayerCount <= 1 || fbWidth <= 0.f || fbHeight <= 0.f || !stereo_frame_provider_active()) {
+    return false;
+  }
+  const auto region = stereo_replay::player_region({0.f, 0.f, fbWidth, fbHeight}, g_stereoReplayPlayerCount,
+                                                   g_stereoReplayPlayerIndex, g_stereoReplaySplitAxis);
+  const stereo_replay::SubviewRect viewport{vpLeft, vpTop, vpWidth, vpHeight};
+  const stereo_replay::SubviewRect scissor{scLeft, scTop, scWidth, scHeight};
+  return !stereo_replay::replay_player_one_draw(viewport, region, /*perspective=*/true, false) ||
+         !stereo_replay::subviews_overlap(scissor, region);
+}
+
 static std::array<float, 16> g_stereoExcludedSubviews{};
 static uint32_t g_stereoExcludedSubviewCount = 0;
 

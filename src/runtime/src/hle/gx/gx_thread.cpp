@@ -286,11 +286,11 @@ void ConsumerLoop() {
         Header header;
         std::memcpy(&header, g_ring + (head & kRingMask), sizeof(header));
         if (header.invoke != 0) {
-            // Busy time and the costliest-records profile are statistics only: time one record in 8 and count
-            // it 8 times. Two clock reads for each of ~8400 records a frame were a measurable share of the GX
-            // thread on a Quest 3 (ViiSports Golf, 2026-12-18). FIFO chunks, the expensive records, are always timed.
-            const bool timed = header.invoke == reinterpret_cast<uint64_t>(&FifoInvoke) || (++timingTick & 7u) == 0u;
-            const uint64_t weight = header.invoke == reinterpret_cast<uint64_t>(&FifoInvoke) ? 1u : 8u;
+            // Busy time and the costliest-records profile are statistics only. Sampling one record
+            // in 32 (weighted) instead of timing every FIFO chunk + one in 8 was costing visible
+            // clock_gettime time on the GX thread in Table Tennis; the averages stay representative.
+            const bool timed = (++timingTick & 31u) == 0u;
+            const uint64_t weight = 32u;
             const auto started = timed ? Clock::now() : Clock::time_point{};
             const uint8_t* payload = g_ring + ((head + kHeaderBytes) & kRingMask);
             uintptr_t profileKey = kProfileKeyFifo;
@@ -415,6 +415,14 @@ uint64_t PostFence() {
 
 bool FenceDone(uint64_t sequence) noexcept {
     return g_fenceCompleted.load(std::memory_order_acquire) >= sequence;
+}
+
+void WaitFence(uint64_t sequence) {
+    if (!g_enabled || !g_started || t_isGxThread || sequence == 0u || FenceDone(sequence)) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(g_mutex);
+    g_cvFence.wait(lock, [sequence] { return g_fenceCompleted.load(std::memory_order_acquire) >= sequence; });
 }
 
 void PostFifoWord(uint32_t value, uint32_t sizeBytes) {

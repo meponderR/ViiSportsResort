@@ -33,6 +33,10 @@ void Drain();
 // waiting (0 when the GX thread is not running). FenceDone() polls it.
 uint64_t PostFence();
 bool FenceDone(uint64_t sequence) noexcept;
+// Game thread: blocks on the host until the fence completes without parking the
+// guest thread or pumping guest timing (deterministic netplay: GX speed must not
+// decide how many guest threads/frames run while DrawDone waits).
+void WaitFence(uint64_t sequence);
 // Publishes the open immediate-mode FIFO chunk. Post() does this itself.
 void FlushFifo();
 // Invoked at bounded intervals while the game thread blocks in Drain() or on

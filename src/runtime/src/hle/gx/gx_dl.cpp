@@ -1050,6 +1050,7 @@ struct AppliedArrayState {
 static std::array<AppliedArrayState, GX_VA_MAX_ATTR> s_appliedArrays{};
 
 static void InvalidateAppliedAuroraState() {
+    GxStream::InvalidateVtxPublishCache();
     s_appliedVtxDescValid = false;
     s_appliedVtxAttrFmtValid.fill(false);
     for (auto& array : s_appliedArrays) {
@@ -1114,6 +1115,10 @@ static void ApplyAuroraVtxDesc() {
         }
     }
     s_appliedVtxDescValid = true;
+    // Aurora's live descriptors now hold the display-list form (indexed attributes
+    // stay indexed, whereas raw FIFO publishes them expanded as GX_DIRECT). The raw
+    // publish memo must not believe its own direct form is still live.
+    GxStream::InvalidateVtxPublishCache();
 }
 
 // Size of one element of the guest array an indexed attribute reads from. An

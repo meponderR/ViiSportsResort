@@ -361,7 +361,36 @@ struct AuroraVtxPublishOptions {
     int fmtLoopLast;
 };
 
+// Bumped whenever a draw path overwrites Aurora's live vertex state outside the
+// HLE setters below (display-list fallback parse); the publish memo in
+// PublishAuroraVtxState then republishes instead of trusting a generation match.
+inline uint32_t& VtxPublishEpoch() noexcept {
+    static uint32_t epoch = 1u;
+    return epoch;
+}
+inline void InvalidateVtxPublishCache() noexcept { ++VtxPublishEpoch(); }
+
 inline void PublishAuroraVtxState(GXVtxFmt fmt, const AuroraVtxPublishOptions& options) {
+    // The state the three publish sites send is a pure function of the HLE
+    // vertex generation + VAT row + the options. Consecutive raw draws almost
+    // always repeat the same state; calling 26 GXSetVtxDesc/GXSetVtxAttrFmt
+    // pairs per draw was a visible share of the GX thread on Quest.
+    struct PublishMemo {
+        uint32_t epoch = 0;
+        uint32_t generation = 0;
+        uint8_t fmt = 0xFF;
+        uint8_t includeNbt = 0;
+        int8_t first = -1;
+        int8_t last = -1;
+    };
+    static thread_local PublishMemo memo{};
+    const uint32_t epoch = VtxPublishEpoch();
+    const uint32_t generation = g_hleGxState.vtxStateGeneration;
+    if (memo.epoch == epoch && memo.generation == generation && memo.fmt == static_cast<uint8_t>(fmt) &&
+        memo.includeNbt == static_cast<uint8_t>(options.includeNbt) && memo.first == options.fmtLoopFirst &&
+        memo.last == options.fmtLoopLast) {
+        return;
+    }
     for (int attr = 0; attr < 26; ++attr) {
         if (!options.includeNbt && attr == GX_VA_NBT) {
             continue;
@@ -385,6 +414,8 @@ inline void PublishAuroraVtxState(GXVtxFmt fmt, const AuroraVtxPublishOptions& o
         const auto& f = g_hleGxState.vtxAttrFmt[fmt][attr];
         GXSetVtxAttrFmt(fmt, gxAttr, f.cnt, f.type, f.frac);
     }
+    memo = PublishMemo{epoch, generation, static_cast<uint8_t>(fmt), static_cast<uint8_t>(options.includeNbt),
+                       static_cast<int8_t>(options.fmtLoopFirst), static_cast<int8_t>(options.fmtLoopLast)};
 }
 
 } // namespace GxStream

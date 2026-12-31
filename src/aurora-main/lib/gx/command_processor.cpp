@@ -3179,6 +3179,20 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
 }
 
 static void push_resolved_draw(const ResolvedDraw& draw) {
+  if (g_gxState.projType == GX_PERSPECTIVE) {
+    // Stereo split-screen: perspective draws outside the local player's pane are
+    // dropped by the eye replay; do not build uniforms/bind groups/draw commands
+    // for them on the producer either (the Quest host only presents the headset).
+    const auto [fbWidth, fbHeight] = logical_fb_size();
+    const auto& vp = g_gxState.logicalViewport;
+    const auto& sc = g_gxState.logicalScissor;
+    if (fbWidth > 0 && fbHeight > 0 &&
+        aurora::gfx::skip_remote_split_draw(vp.left, vp.top, vp.width, vp.height, static_cast<float>(sc.x),
+                                            static_cast<float>(sc.y), static_cast<float>(sc.width),
+                                            static_cast<float>(sc.height), fbWidth, fbHeight)) {
+      return;
+    }
+  }
   const auto& pipelineState = resolve_pipeline_state(draw.prim, draw.fmt);
   const auto& info = pipelineState.shaderInfo;
 

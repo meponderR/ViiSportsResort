@@ -3919,12 +3919,21 @@ void aurora_texture_memory_stats(int64_t* liveCount, int64_t* liveBytes, uint32_
 }
 void aurora_set_stereo_local_player_count(uint32_t count) {
   aurora::g_pendingStereoLocalPlayerCount = count >= 1 && count <= 4 ? count : 1;
+  aurora::gfx::note_stereo_replay_layout(aurora::g_pendingStereoLocalPlayerCount,
+                                         aurora::g_pendingStereoLocalPlayerIndex,
+                                         aurora::g_pendingStereoSplitAxis);
 }
 void aurora_set_stereo_local_player_index(uint32_t index) {
   aurora::g_pendingStereoLocalPlayerIndex = index <= 3 ? index : 0;
+  aurora::gfx::note_stereo_replay_layout(aurora::g_pendingStereoLocalPlayerCount,
+                                         aurora::g_pendingStereoLocalPlayerIndex,
+                                         aurora::g_pendingStereoSplitAxis);
 }
 void aurora_set_stereo_split_axis(uint32_t axis) {
   aurora::g_pendingStereoSplitAxis = axis == 1 ? 1 : 0;
+  aurora::gfx::note_stereo_replay_layout(aurora::g_pendingStereoLocalPlayerCount,
+                                         aurora::g_pendingStereoLocalPlayerIndex,
+                                         aurora::g_pendingStereoSplitAxis);
 }
 void aurora_set_frame_worker_wait_callback(AuroraFrameWorkerWaitCallback callback) {
   aurora::g_frameWorkerWaitCallback.store(callback, std::memory_order_release);
