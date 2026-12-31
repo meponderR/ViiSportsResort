@@ -39,10 +39,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 namespace mkw::vr {
 std::mutex g_policy_mutex;
@@ -719,7 +723,21 @@ extern "C" void WsrPngReplay_804802e8(CpuContext* ctx) {
         const uint32_t replayRef = Memory::Read32(ctx->gpr[13] - 0x2988u);
         mkw::vr::PngTelemetryReplay(replayRef);
     }
-    if (mkw::vr::WsrVRCurrentSceneId() == 11 && mkw::vr::MkwVRPolicySessionActive()) {
+    // Diagnostic toe-hold for the live flow: debug.viisports.skip_png_replay=0 (Android) / WSR_PNG_REPLAY_SKIP=0
+    // runs the vanilla replay instead of the VR skip (used to A/B the post-point state machine).
+    static const bool replaySkipOn = [] {
+#if defined(__ANDROID__)
+        return [] {
+            char value[PROP_VALUE_MAX]{};
+            const int n = __system_property_get("debug.viisports.skip_png_replay", value);
+            return n == 0 || value[0] != '0';
+        }();
+#else
+        const char* env = std::getenv("WSR_PNG_REPLAY_SKIP");
+        return env == nullptr || env[0] != '0';
+#endif
+    }();
+    if (replaySkipOn && mkw::vr::WsrVRCurrentSceneId() == 11 && mkw::vr::MkwVRPolicySessionActive()) {
         const CpuContext saved = *ctx;
         const uint32_t self = ctx->gpr[3];
         const uint32_t ref = Memory::Read32(ctx->gpr[13] - 0x2988u);

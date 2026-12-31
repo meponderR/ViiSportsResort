@@ -75,7 +75,7 @@ In `wsr_vr_table_tennis.cpp`, with the rig in `wsr_vr_table_tennis.h`.
 |---|---|
 | Shot guidance on your returns | `PngGuideShot`, from the `0x8045E718` wrapper |
 | The game's own 30-frame re-aim is switched off after a guided shot | `WsrVRPngPlayerHit` |
-| Serve guidance | `PngGuideShot` (serve), `WsrVRPngRacketBallTest` |
+| Serve guidance (net clearance pass, (vy, vz) scan fallback) | `PngGuideShot` (serve), `PngFlight::netClr`, `WsrVRPngRacketBallTest` |
 | Opponent returns aimed at you | `WsrVRPngPlayerHit` (CPU branch) |
 | Large paddle and hit area | `kPngPaddleFaceM`, `WsrVRPngRacketBallTest` |
 | A moving paddle plays the game's full shot | `PngWriteHitSwing`, `WsrVRPngRacketBallTest` |
@@ -83,6 +83,7 @@ In `wsr_vr_table_tennis.cpp`, with the rig in `wsr_vr_table_tennis.h`.
 | Height reset on Right B | `WsrVRPngResetHeight`, `resort_wiimote_kbm.cpp` |
 | No Mii close-up at the start of the Return Challenge | `WsrPngCameraMode_80457224` in `wsr_vr_culling.cpp` |
 | No ground shadow overlays | `aurora_set_skip_shadow_overlays`, Aurora `push_resolved_draw` |
+| Harness paddles for the unattended netplay CLI (debug only): world pose + face normal via `debug.wiicompiled.pngpaddle` (P1) and `debug.wiicompiled.pngpaddle2` / `WSR_PNGPADDLE2_FILE` (netplay P2) | `ReadDebugPaddleSpec`, `PngPaddleModelWorld`, `WsrVRPngRacketPoseUpdated`, `WsrVRPngRacketBallTest`, `WsrVRPngPlayerHit` |
 
 ## Bowling
 
@@ -238,3 +239,13 @@ In `wsr_vr_vehicles.cpp`, with the rig in `wsr_vr_vehicles.h`.
 | A Nunchuk is always there (Power Cruising, Cycling) | `NunchukAttached` in `resort_wiimote_kbm.cpp` |
 | The left grip does not press − | Minus mask in `resort_wiimote_kbm.cpp` |
 | Things visible close to the face | `VrNearClampForScene` in `gx_transform.cpp` |
+
+## Netplay determinism and CLI harness
+
+| Change | Where |
+|---|---|
+| AX mix runs synchronously on the guest thread in deterministic mode (was a host worker thread racing the guest's AX bookkeeping) | `AxDspHle::DispatchCommandList` in `hle/audio/ax_mix.cpp` |
+| Bluetooth HCI timers / ACL refills follow the virtual lockstep clock (`NowUs`) | `hle/bluetooth/bt_usb_device.cpp` |
+| Per-chunk MEM1 hash dump and raw chunk dumps for offline desync diffs (`WII_NETPLAY_HASH_DUMP`, `WII_NETPLAY_DUMP_CHUNK=a,b,...`) | `DumpMem1ChunkHashes`, `ComputeMem1Hash` in `netplay/wsr_netplay.cpp` |
+| Table Tennis flow/score/ball telemetry for the CLI (`debug.wiicompiled.pngflow`): `pngflow` log lines and `png_state.txt` with `score1`/`score2` read from `*(ref+384)` +32/+36 | `PngTelemetry*` in `wsr_vr_table_tennis.cpp`, `WsrPngFlow_*` in `wsr_vr_culling.cpp` |
+| CLI end-to-end runner (menus, 2P prompt, serves, captures, metrics) | `tools/netplay_e2e.ps1` |

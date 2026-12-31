@@ -1612,7 +1612,23 @@ extern "C" void WsrPngRacketBallTest_80466420(CpuContext* ctx) {
     const int result = mkw::vr::WsrVRPngRacketBallTest(ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6], ctx->gpr[7],
                                                         ctx->gpr[8], ctx->gpr[9], fromPlayerUpdate);
     if (result < 0) {
+        const uint32_t ctl = ctx->gpr[3];
         MKW_GUEST_FUNC(80466420)(ctx);
+        // Debug-only (pngflow telemetry): the game's own racket-ball test result for a non-VR (desktop) player.
+        if (mkw::vr::PngTelemetryEnabled() && mkw::vr::WsrVRCurrentSceneId() == 11u) {
+            static uint32_t s_lines = 0u;
+            const uint32_t gameResult = ctx->gpr[3];
+            if (s_lines < 160u && (gameResult != 0u || s_lines < 16u)) {
+                ++s_lines;
+                const uint32_t plr = Memory::Contains(ctl + 8u, 4u) ? Memory::Read32(ctl + 8u) : 0u;
+                const uint32_t s190 = Memory::Contains(ctl + 0x190u, 4u) ? Memory::Read32(ctl + 0x190u) : 0u;
+                const uint32_t a1A4 = Memory::Contains(ctl + 0x1A4u, 4u) ? Memory::Read32(ctl + 0x1A4u) : 0u;
+                std::fprintf(stderr,
+                             "[wsr-vr] pngdbg gametest ctl=%08X player=%08X fromUpdate=%d result=%u s190=%u s1A4=%u\n",
+                             ctl, plr, fromPlayerUpdate ? 1 : 0, gameResult, s190, a1A4);
+                std::fflush(stderr);
+            }
+        }
         return;
     }
     ctx->gpr[3] = static_cast<uint32_t>(result);
@@ -1642,6 +1658,72 @@ extern "C" void WsrPngFlow_80480934(CpuContext* ctx) {
 REGISTER_NATIVE_FUNCTION_AS(0x80480934, WsrPngFlow_80480934, "WsrPngFlow_80480934");
 extern "C" void WsrPngFlow_804809b8(CpuContext* ctx) {
     mkw::vr::PngTelemetryFlow(0x804809B8u, "rally", ctx->gpr[3], PngFlowRef(ctx));
+    // Debug-only state-machine trace for the rally step (pngflow telemetry): the step moves to state 4 (end)
+    // when event 406 is set and vfunc+72 (0x802A6418, "hidden") of *(*(mgr+400)+164) is nonzero. Log every
+    // change of the inputs and of the event log of the step object, plus a periodic snapshot.
+    if (mkw::vr::PngTelemetryEnabled() && ctx->gpr[13] != 0u) {
+        static uint32_t s_calls = 0u, s_lastKey = 0xFFFFFFFFu, s_qsig = 0xFFFFFFFFu, s_lines = 0u;
+        const uint32_t callNo = s_calls++;
+        const uint32_t mgr = Memory::Read32(ctx->gpr[13] - 10632u);
+        const uint32_t self = ctx->gpr[3];
+        const uint32_t obj = (self != 0u && Memory::Contains(self + 4u, 4u)) ? Memory::Read32(self + 4u) : 0u;
+        const uint32_t m384 = (mgr != 0u && Memory::Contains(mgr + 384u, 4u)) ? Memory::Read32(mgr + 384u) : 0u;
+        const uint32_t O = (mgr != 0u && Memory::Contains(mgr + 400u, 4u)) ? Memory::Read32(mgr + 400u) : 0u;
+        const uint32_t A = (O != 0u && Memory::Contains(O + 164u, 4u)) ? Memory::Read32(O + 164u) : 0u;
+        const uint32_t w24 = (m384 != 0u && Memory::Contains(m384 + 0x18u, 4u)) ? Memory::Read32(m384 + 0x18u) : 0u;
+        const int32_t frame = (A != 0u && Memory::Contains(A + 124u, 4u)) ? static_cast<int32_t>(Memory::Read32(A + 124u)) : -1;
+        const int32_t endA = (A != 0u && Memory::Contains(A + 104u, 4u)) ? static_cast<int32_t>(Memory::Read32(A + 104u)) : -1;
+        const int32_t endB = (A != 0u && Memory::Contains(A + 112u, 4u)) ? static_cast<int32_t>(Memory::Read32(A + 112u)) : -1;
+        const uint32_t f21 = (A != 0u && Memory::Contains(A + 121u, 1u)) ? Memory::Read8(A + 121u) : 0u;
+        const int hidden = ((frame - 1) == endA) || (((frame - 1) == endB) && f21 != 0u) ? 1 : 0;
+        uint32_t qsig = 0u, qn = 0u;
+        uint32_t last12[12]{};
+        if (obj != 0u && Memory::Contains(obj + 12u, 8u) && Memory::Contains(obj + 252u, 4u)) {
+            const uint32_t qend = Memory::Read32(obj + 252u);
+            if (qend >= obj + 12u && qend <= obj + 12u + 8u * 64u) {
+                for (uint32_t p = obj + 12u; p + 8u <= qend; p += 8u) {
+                    const uint32_t id = Memory::Read32(p), val = Memory::Read32(p + 4u);
+                    qsig = qsig * 131u + id * 7u + val;
+                    last12[qn % 12u] = (id << 16) | (val & 0xFFFFu);
+                    ++qn;
+                }
+            }
+        }
+        const uint32_t key = (w24 != 0u ? 1u : 0u) | (static_cast<uint32_t>(hidden) << 1) |
+                             ((static_cast<uint32_t>(frame) & 0x3FFu) << 2) | (f21 << 12) | ((endB & 0x3FFu) << 13);
+        if (key != s_lastKey || qsig != s_qsig) {
+            s_lastKey = key;
+            s_qsig = qsig;
+            if (s_lines++ < 600u) {
+                char qbuf[200];
+                size_t qo = 0;
+                qbuf[0] = 0;
+                const uint32_t first = qn > 12u ? qn - 12u : 0u;
+                for (uint32_t i = first; i < qn && qo + 14 < sizeof qbuf; ++i) {
+                    const uint32_t e = last12[i % 12u];
+                    qo += static_cast<size_t>(std::snprintf(qbuf + qo, sizeof qbuf - qo, " %u:%u", e >> 16, e & 0xFFFFu));
+                }
+                std::fprintf(stderr, "[wsr-vr] pngdbg rally2 call=%u w24=%u hidden=%d frame=%d endA=%d endB=%d f21=%u qn=%u q=[%s ]\n",
+                             callNo, w24, hidden, frame, endA, endB, f21, qn, qbuf);
+                std::fflush(stderr);
+            }
+        }
+        if ((callNo % 20u) == 0u && s_lines++ < 600u) {
+            const uint32_t o200 = (O != 0u && Memory::Contains(O + 200u, 2u)) ? Memory::Read8(O + 200u) : 0u;
+            const uint32_t o201 = (O != 0u && Memory::Contains(O + 201u, 2u)) ? Memory::Read8(O + 201u) : 0u;
+            const uint32_t a208 = (A != 0u && Memory::Contains(A + 208u, 1u)) ? Memory::Read8(A + 208u) : 0u;
+            const uint32_t a252 = (A != 0u && Memory::Contains(A + 252u, 4u)) ? Memory::Read32(A + 252u) : 0u;
+            mkw::vr::PngTelemetryTraceBall trace{};
+            mkw::vr::PngTelemetryReadTraceBall(trace);
+            std::fprintf(stderr,
+                         "[wsr-vr] pngdbg rallyS call=%u mgr=%08X m384=%08X w24=%u O=%08X A=%08X frame=%d endA=%d endB=%d "
+                         "f21=%u hidden=%d o200=%u o201=%u a208=%u a252=%u ball=(%.2f,%.2f,%.2f) bf=%llu\n",
+                         callNo, mgr, m384, w24, O, A, frame, endA, endB, f21, hidden, o200, o201, a208, a252, trace.x,
+                         trace.y, trace.z, static_cast<unsigned long long>(trace.frame));
+            std::fflush(stderr);
+            mkw::vr::PngTelemetryOppSnapshot(callNo);
+        }
+    }
     MKW_GUEST_FUNC(804809B8)(ctx);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x804809B8, WsrPngFlow_804809b8, "WsrPngFlow_804809b8");

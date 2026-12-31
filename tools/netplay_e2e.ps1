@@ -44,6 +44,8 @@ New-Item -ItemType Directory -Force $script:OutDir, (Join-Path $script:OutDir 'l
 $script:LogFile = Join-Path $script:OutDir 'e2e.log'
 $script:Checks = New-Object System.Collections.Generic.List[object]
 $script:Seq = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 100
+$script:P1FirstServeDone = $false  # first serve of the match is tossed from the intro stance (see Invoke-P1ServeQuest)
+$script:P2FirstServeDone = $false  # same for P2 (see Invoke-DesktopServe)
 $script:PcProc = $null
 $script:PcHostProc = $null
 $script:HostLog = ''
@@ -451,6 +453,8 @@ function Start-PcPeer {
     $env:RESORT_WIIMOTE_LOG = '1'
     $env:WII_PNGFLOW = '1'
     $env:RESORT_HEADLESS = '1'
+    # Harness paddle for netplay P2 (see Invoke-DesktopServe / ReadDebugPaddleSpec in wsr_vr_table_tennis.cpp)
+    $env:WSR_PNGPADDLE2_FILE = Join-Path $script:OutDir 'p2_paddle.txt'
     Write-Log "starting PC $Role -> $(if ($Role -eq 'client') { "${TargetIp}:${PortHost} (local :${PortClient})" } else { "local :${PortHost} (peer :${PortClient})" }), synth=$(Split-Path -Leaf $SynthPath), user-data=$UserData"
     if (-not (Test-Path $script:Exe)) { throw "Game exe not found: $($script:Exe) (run with -Build first)" }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -857,62 +861,136 @@ function Invoke-StartAndPrompt {
 }
 
 function Invoke-P1ServeQuest {
-    # Verified live serve: A tosses the ball, then the right-hand VR paddle sweeps through it (pose6dof offsets).
-    $flowBefore = Get-HostLogCount 'pngflow'
+    # A tosses the ball and the VR paddle meets it. The headset's controllers are idle/untracked during
+    # unattended runs, so the debug prop debug.wiicompiled.pngpaddle (PngPaddleModelWorld, scene 11) hovers the
+    # paddle at P1's serve spot facing up: the tossed ball rises into the face (ball trace, run 21:29:
+    # first serve of the match tossed from x=-4.41, z=-17.06; after a point the left-handed server stands at
+    # x=+4.61, z=-17.06). Try the expected spot, then the other one on a re-toss; serve guidance fixes the shot.
     $contactBefore = Get-HostLogCount 'png paddle contact'
-    $ptsBefore = 0; $st0 = Get-HostFlowState; if ($st0 -and $st0.points) { $ptsBefore = [int]$st0.points }
     Set-Pointer -Player 1 -X '-0.51' -Y '-0.06'
-    Start-Sleep -Milliseconds 250
-    $S = Next-Seq
-    $s1 = $S + 1; $s2 = $S + 2; $s3 = $S + 3; $s4 = $S + 4; $s5 = $S + 5; $s6 = $S + 6
-    $cmd = "setprop debug.wiicompiled.pose6dof off; sleep 0.15; " +
-           "setprop debug.wiicompiled.inject ${s2}:a; sleep 0.22; " +
-           "setprop debug.wiicompiled.pose6dof ${s3}:0,0,0,0,0,0,0.02,0.20,-0.08; sleep 0.09; " +
-           "setprop debug.wiicompiled.pose6dof ${s4}:0,0,0,0,0,0,0.06,0.42,-0.22; sleep 0.09; " +
-           "setprop debug.wiicompiled.pose6dof ${s5}:0,0,0,0,0,0,0.10,0.58,-0.40; sleep 0.10; " +
-           "setprop debug.wiicompiled.pose6dof ${s6}:0,0,0,0,0,0,0.08,0.45,-0.60; sleep 0.25; " +
-           "setprop debug.wiicompiled.pose6dof off"
-    Adb-Sh $cmd | Out-Null
-    $script:Seq = $s6
-    Start-Sleep -Milliseconds 900
-    $st = Get-HostFlowState
-    return ((Get-HostLogCount 'png paddle contact') -gt $contactBefore) -or
-           ($st -and $st.points -and ([int]$st.points -gt $ptsBefore)) -or
-           ((Get-HostLogCount 'pngflow') -gt $flowBefore)
+    Start-Sleep -Milliseconds 200
+    # The A toss only counts in the rally step (0x804809B8, the serve prompt); wait for it after a replay/end.
+    $until = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $until) {
+        $st = Get-HostFlowState
+        if ($st -and $st.state -and ("$($st.state)" -match '804809b8')) { break }
+        Start-Sleep -Milliseconds 300
+    }
+    $spots = if ($script:P1FirstServeDone) {
+        @(@('4.61', '5.40', '-17.06'), @('-4.10', '5.40', '-17.15'))
+    } else {
+        @(@('-4.10', '5.40', '-17.15'), @('4.61', '5.40', '-17.06'))
+    }
+    foreach ($sp in $spots) {
+        $S = Next-Seq
+        $s1 = $S + 1; $s2 = $S + 2
+        $cmd = "setprop debug.wiicompiled.pngpaddle ${s1}:$($sp[0]),$($sp[1]),$($sp[2]),0,1,0; sleep 0.25; " +
+               "setprop debug.wiicompiled.inject ${s2}:a"
+        Adb-Sh $cmd | Out-Null
+        $script:Seq = $s2
+        $deadline = (Get-Date).AddMilliseconds(2300)
+        $hit = $false
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 240
+            if ((Get-HostLogCount 'png paddle contact') -gt $contactBefore) { $hit = $true; break }
+        }
+        if ($hit) {
+            $script:P1FirstServeDone = $true
+            Start-Sleep -Milliseconds 300
+            return $true
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
 }
 
 function Invoke-DesktopServe {
-    # Desktop player: A tosses the ball, then swing right as it reaches paddle height (~200-350 ms after A down,
-    # matching the verified Quest serve window). Detect contact/score via flow points or new pngflow state.
+    # Netplay P2 serve from the desktop client (Quest-host mode). The desktop's vanilla Wii Remote racket cannot
+    # reliably strike the high toss, so both peers write the same harness paddle pose (debug.wiicompiled.pngpaddle2
+    # prop on the Quest host for P2's controller, WSR_PNGPADDLE2_FILE on the desktop client for its own P2):
+    # P2's serve toss rises in P2's frame at (-4.42, y, -17.06) = world (4.42, y, 17.06); the paddle waits at
+    # world (4.42, 5.40, 17.06) facing up, so the rising ball enters the face slab at y ~ 4.27 and the serve
+    # guidance takes over. A is tapped through the P2 synth file (virtual Wii Remote), like the other P2 inputs.
     param([int]$Player)
     $state = if ($Player -eq 1) { $script:P1S } else { $script:P2S }
     $flowBefore = Get-HostLogCount 'pngflow'
-    $ptsBefore = 0; $st0 = Get-HostFlowState; if ($st0 -and $st0.points) { $ptsBefore = [int]$st0.points }
+    $sc0 = Get-HostFlowState
+    $score0 = if ($sc0 -and $sc0.ContainsKey('score1')) { [int]$sc0.score1 + [int]$sc0.score2 } else { 0 }
+    # The A toss only counts in the rally step (the serve prompt); wait for it after the replay/end steps.
+    $until = (Get-Date).AddSeconds(5)
+    while ((Get-Date) -lt $until) {
+        $st = Get-HostFlowState
+        if ($st -and $st.state -and ("$($st.state)" -match '804809b8')) { break }
+        Start-Sleep -Milliseconds 300
+    }
+    if ($Player -eq 2 -and $Mode -eq 'quest') {
+        # Toss spots (ball trace, run 22:01): P2's first serve of the match is tossed from world (4.42, y, 17.10)
+        # (intro stance); after that point P2 serves from (-4.61, y, 17.10). Try the expected spot, then the other.
+        $spots = if ($script:P2FirstServeDone) {
+            @(@('-4.61', '5.40', '17.10'), @('4.42', '5.40', '17.10'))
+        } else {
+            @(@('4.42', '5.40', '17.10'), @('-4.61', '5.40', '17.10'))
+        }
+        foreach ($sp in $spots) {
+            $S = Next-Seq
+            $spec = "$($S + 1):$($sp[0]),$($sp[1]),$($sp[2]),0,1,0"
+            [System.IO.File]::WriteAllText((Join-Path $script:OutDir 'p2_paddle.txt'), $spec + "`n")
+            Adb-Sh "setprop debug.wiicompiled.pngpaddle2 '$spec'" | Out-Null
+            $script:Seq = $S + 1
+            Start-Sleep -Milliseconds 450
+            $state.swing = '0,0'
+            $state.hold = 'a'
+            Sync-Synth 2
+            Start-Sleep -Milliseconds 150
+            $state.hold = ''
+            Sync-Synth 2
+            Write-Log "P2 harness paddle at world ($($sp[0]),$($sp[1]),$($sp[2])) + A toss"
+            $deadline = (Get-Date).AddSeconds(6)
+            $ok = $false
+            while ((Get-Date) -lt $deadline) {
+                Start-Sleep -Milliseconds 350
+                $st = Get-HostFlowState
+                $score1 = if ($st -and $st.ContainsKey('score1')) { [int]$st.score1 + [int]$st.score2 } else { 0 }
+                if ($score1 -gt $score0) {
+                    Write-Log "P2 serve scored (score=$($st.score1)-$($st.score2))"
+                    $script:P2FirstServeDone = $true
+                    $ok = $true
+                    break
+                }
+            }
+            if ($ok) { break }
+        }
+        # Clear the P2 harness paddle so it cannot touch a later rally ball.
+        [System.IO.File]::WriteAllText((Join-Path $script:OutDir 'p2_paddle.txt'), "off`n")
+        Adb-Sh 'setprop debug.wiicompiled.pngpaddle2 off' | Out-Null
+        return $ok
+    }
+    # Fallback (non-Quest modes): vanilla virtual-remote swings.
     if ($Player -eq 1) { Set-Pointer -Player 1 -X '-0.5' -Y '0.0' } else { Set-Pointer -Player 2 -X '0.5' -Y '0.0' }
     $attempts = @(
-        @{ wind = '1,0';  snap = '-1,0'; waitMs = 150 },
-        @{ wind = '-1,0'; snap = '1,0';  waitMs = 180 },
-        @{ wind = '0,1';  snap = '0,-1'; waitMs = 200 },
-        @{ wind = '1,0';  snap = '-1,0'; waitMs = 280 }
+        @{ snap = '-1,0'; waitMs = 2400 },
+        @{ snap = '0,-1'; waitMs = 2200 },
+        @{ snap = '1,0';  waitMs = 2700 },
+        @{ snap = '0,-1'; waitMs = 3000 }
     )
     foreach ($att in $attempts) {
-        # Wind up paddle before/during toss, then snap across center (108 deg sweep at peak angular velocity).
-        $state.swing = $att.wind
+        $state.swing = '0,0'
         $state.hold = 'a'
         Sync-Synth $Player
-        Start-Sleep -Milliseconds 140
+        Start-Sleep -Milliseconds 150
         $state.hold = ''
         Sync-Synth $Player
         Start-Sleep -Milliseconds $att.waitMs
         $state.swing = $att.snap
         Sync-Synth $Player
-        Write-Log "P$Player toss + wind=$($att.wind) -> snap=$($att.snap) (wait=$($att.waitMs)ms)"
-        Start-Sleep -Milliseconds 320
+        Write-Log "P$Player toss -> swing=$($att.snap) (wait=$($att.waitMs)ms)"
+        Start-Sleep -Milliseconds 360
         $state.swing = '0,0'
         Sync-Synth $Player
-        Start-Sleep -Milliseconds 1600
+        Start-Sleep -Milliseconds 2200
         $st = Get-HostFlowState
-        if (($st -and $st.points -and ([int]$st.points -gt $ptsBefore)) -or ((Get-HostLogCount 'pngflow') -gt $flowBefore)) { return $true }
+        $score1 = if ($st -and $st.ContainsKey('score1')) { [int]$st.score1 + [int]$st.score2 } else { 0 }
+        if ($score1 -gt $score0 -or ((Get-HostLogCount 'pngflow') -gt $flowBefore)) { return $true }
     }
     return $false
 }
@@ -921,13 +999,22 @@ function Invoke-ServeLoop {
     $deadline = if ($script:Deadline) { $script:Deadline } else { (Get-Date).AddSeconds($TimeoutSeconds) }
     $round = 0
     $hitsP1 = 0; $hitsP2 = 0
+    # Real scores from the match object (*(ref+384) +32/+36, exported in png_state.txt as score1/score2)
+    $scoreOf = {
+        param($s)
+        if ($s -and $s.ContainsKey('score1') -and $s.ContainsKey('score2')) {
+            return @([int]$s.score1, [int]$s.score2)
+        }
+        return @(0, 0)
+    }
     while ((Get-Date) -lt $deadline) {
         $st = Get-HostFlowState
-        $points = if ($st -and $st.points) { [int]$st.points } else { 0 }
+        $sc = & $scoreOf $st
+        $points = $sc[0] + $sc[1]
         if ($points -ge $TargetPoints) { break }
         $round++
-        if ($round -gt $MaxServeRounds) { Write-Log "serve rounds exhausted ($MaxServeRounds), points=$points" 'WARN'; break }
-        Write-Log "serve round $round (points=$points state=$(if ($st) { "$($st.event) $($st.state)" } else { '?' }))"
+        if ($round -gt $MaxServeRounds) { Write-Log "serve rounds exhausted ($MaxServeRounds), score=$($sc[0])-$($sc[1])" 'WARN'; break }
+        Write-Log "serve round $round (score=$($sc[0])-$($sc[1]) state=$(if ($st) { "$($st.event) $($st.state)" } else { '?' }))"
         $ptsBefore = $points
         $flowBefore = Get-HostLogCount 'pngflow'
         # Table Tennis serve alternates every two points; whoever is not serving only tries a return.
@@ -935,7 +1022,7 @@ function Invoke-ServeLoop {
         if ($Mode -eq 'quest' -and $server -eq 1) {
             $hit = Invoke-P1ServeQuest
             if ($hit) { $hitsP1++; Write-Log 'P1 serve hit the ball' }
-            else { Write-Log 'P1 serve sweep did not log a paddle hit' 'WARN' }
+            else { Write-Log 'P1 serve did not log a paddle hit' 'WARN' }
         } elseif ($Mode -eq 'pc' -and $server -eq 1) {
             $hit = Invoke-DesktopServe -Player 1
             if ($hit) { $hitsP1++; Write-Log 'P1 desktop serve hit the ball' }
@@ -946,29 +1033,36 @@ function Invoke-ServeLoop {
             if ($hit) { $hitsP2++; Write-Log 'P2 serve hit the ball' }
             else { Write-Log 'P2 serve did not log a paddle hit' 'WARN' }
         }
-        # Wait for the point to be scored (replay/point telemetry) or for the flow to change.
-        $waitEnd = (Get-Date).AddSeconds([Math]::Min(9, (Get-RemainingSec)))
+        # Wait for a point to be scored: the score changes (lets and faults that do not score leave it).
+        $waitEnd = (Get-Date).AddSeconds([Math]::Min(10, (Get-RemainingSec)))
+        $scored = $false
         while ((Get-Date) -lt $waitEnd) {
             Start-Sleep -Milliseconds 400
             $st2 = Get-HostFlowState
-            $p2 = if ($st2 -and $st2.points) { [int]$st2.points } else { 0 }
-            if ($p2 -gt $ptsBefore) { Write-Log "point scored (points=$p2)"; break }
+            $sc2 = & $scoreOf $st2
+            if (($sc2[0] + $sc2[1]) -gt $ptsBefore) {
+                Write-Log "point scored (score=$($sc2[0])-$($sc2[1]))"
+                $scored = $true
+                break
+            }
         }
         $st2 = Get-HostFlowState
-        $p2 = if ($st2 -and $st2.points) { [int]$st2.points } else { 0 }
-        if ($p2 -le $ptsBefore) {
+        $sc2 = & $scoreOf $st2
+        if (-not $scored) {
             if ((Get-HostLogCount 'pngflow') -gt $flowBefore) { Show-FlowTail 'serve-round' }
-            # If the server was P2 and failed, give P1's serve a chance on the next round.
             Start-Sleep -Milliseconds 600
         } else {
-            if ($round -eq 1 -or $p2 -eq $TargetPoints) { Capture-Both ("09_point_$p2") }
+            if ($round -eq 1 -or ($sc2[0] + $sc2[1]) -ge $TargetPoints) { Capture-Both ("09_point_$($sc2[0])-$($sc2[1])") }
             Start-Sleep -Milliseconds 2500
         }
     }
     $st = Get-HostFlowState
-    $final = if ($st -and $st.points) { [int]$st.points } else { 0 }
-    Write-Log "serve loop finished: rounds=$round points=$final p1Hits=$hitsP1 p2Hits=$hitsP2"
+    $sc = & $scoreOf $st
+    $final = $sc[0] + $sc[1]
+    Write-Log "serve loop finished: rounds=$round score=$($sc[0])-$($sc[1]) p1Hits=$hitsP1 p2Hits=$hitsP2"
     $script:Report.points = $final
+    $script:Report.score_p1 = $sc[0]
+    $script:Report.score_p2 = $sc[1]
     $script:Report.serve_hits_p1 = $hitsP1
     $script:Report.serve_hits_p2 = $hitsP2
     Capture-Both '10_end'
@@ -1049,7 +1143,8 @@ function Invoke-E2E {
         Q-InstallConfig
         foreach ($kv in @(@('debug.wiicompiled.fpslog', '1'), @('debug.wiicompiled.wiimotelog', '1'),
                 @('debug.wiicompiled.pngflow', '1'), @('debug.wiicompiled.inject', '0:none'),
-                @('debug.wiicompiled.pointer', '0:0,0'), @('debug.wiicompiled.pose6dof', 'off'))) {
+                @('debug.wiicompiled.pointer', '0:0,0'), @('debug.wiicompiled.pose6dof', 'off'),
+                @('debug.wiicompiled.pngpaddle', 'off'), @('debug.wiicompiled.pngpaddle2', 'off'))) {
             Q-SetProp $kv[0] $kv[1]
         }
         $beforeLog = Adb-Sh "ls -td $($script:RemoteRoot)/Logs/base_* 2>/dev/null | head -n 1"
@@ -1226,6 +1321,8 @@ finally {
     if ($Mode -eq 'quest') {
         try {
             Q-PoseOff; Q-PointerOff
+            Q-SetProp 'debug.wiicompiled.pngpaddle' 'off'
+            Q-SetProp 'debug.wiicompiled.pngpaddle2' 'off'
             Q-SetProp 'debug.wiicompiled.inject' '0:none'
             Q-SetProp 'debug.wiicompiled.pointer' 'off'
             Q-SetProp 'debug.wiicompiled.wiimotelog' '0'

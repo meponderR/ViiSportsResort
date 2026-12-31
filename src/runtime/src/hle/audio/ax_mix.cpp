@@ -29,6 +29,8 @@
 #include <string>
 #include <thread>
 
+#include "netplay/wsr_netplay.h"
+
 namespace AxDspHle {
 namespace {
 
@@ -347,7 +349,11 @@ private:
             PushMail(kDspSync);
         }
 
-        const bool deferred = m_mixWorkerEnabled && EnsureMixWorker();
+        // Netplay lockstep: the mix worker runs on a host thread and writes guest PB/aux/output
+        // buffers while the guest keeps running, which races the guest's own AX bookkeeping
+        // (__AXDepopVoice accumulators, PB write-back) and the shared MEM1 hash. In deterministic mode
+        // mix synchronously on the guest thread instead; the result is identical, just not overlapped.
+        const bool deferred = m_mixWorkerEnabled && !mkw::netplay::IsDeterministicClockActive() && EnsureMixWorker();
         m_deferredAux = deferred;
         m_auxInCount = 0;
         if (deferred) {

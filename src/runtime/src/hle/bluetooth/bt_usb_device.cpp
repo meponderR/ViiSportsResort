@@ -3,6 +3,7 @@
 #include "bluetooth/bt_controller.h"
 #include "hle/runtime_parse_helpers.h"
 #include "memory.h"
+#include "netplay/wsr_netplay.h"
 #include "runtime_log.h"
 #include "wiimote_host.h"
 
@@ -58,6 +59,11 @@ Device& Dev() {
 }
 
 uint64_t NowUs() {
+    // Netplay lockstep: HCI page/connection timers and ACL refills must follow the virtual clock,
+    // otherwise the same guest commands schedule events at host-dependent times on each peer.
+    if (mkw::netplay::IsDeterministicClockActive()) {
+        return mkw::netplay::GetVirtualMicroseconds();
+    }
     using namespace std::chrono;
     return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
 }

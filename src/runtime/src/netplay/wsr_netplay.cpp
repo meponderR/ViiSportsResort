@@ -784,15 +784,24 @@ void DumpMem1ChunkHashes(uint32_t frame) {
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
         writeTable("hash2_", buildChunkTable(ptr));
     }
-    // WII_NETPLAY_DUMP_CHUNK=0x006F4000 writes raw 16 KiB of that MEM1 chunk for word-level offline diff.
+    // WII_NETPLAY_DUMP_CHUNK=0x006F4000[,0x00720000,...] writes raw 16 KiB of each listed MEM1 chunk for
+    // word-level offline diff.
     if (const char* chunkEnv = std::getenv("WII_NETPLAY_DUMP_CHUNK"); chunkEnv != nullptr && chunkEnv[0] != '\0') {
-        const unsigned long off = std::strtoul(chunkEnv, nullptr, 0);
-        if (off < kSize) {
-            const size_t len = std::min(kChunk, kSize - static_cast<size_t>(off));
-            char cname[96];
-            std::snprintf(cname, sizeof(cname), "netplay_chunk_%08lx_%s_%u.bin", off, roleName, frame);
-            std::ofstream cout(std::filesystem::path(dir) / cname, std::ios::binary | std::ios::trunc);
-            cout.write(reinterpret_cast<const char*>(ptr + off), static_cast<std::streamsize>(len));
+        const char* p = chunkEnv;
+        while (*p != '\0') {
+            char* end = nullptr;
+            const unsigned long off = std::strtoul(p, &end, 0);
+            if (end != p && off < kSize) {
+                const size_t len = std::min(kChunk, kSize - static_cast<size_t>(off));
+                char cname[96];
+                std::snprintf(cname, sizeof(cname), "netplay_chunk_%08lx_%s_%u.bin", off, roleName, frame);
+                std::ofstream cout(std::filesystem::path(dir) / cname, std::ios::binary | std::ios::trunc);
+                cout.write(reinterpret_cast<const char*>(ptr + off), static_cast<std::streamsize>(len));
+            }
+            if (end == p) {
+                break;
+            }
+            p = (*end == ',') ? end + 1 : end;
         }
     }
     // WII_NETPLAY_DUMP_FULL_FRAMES=300,330 also writes the full 24 MiB MEM1 for those frames.
@@ -2905,6 +2914,9 @@ void AdvanceDeterministicFrame() {
         // an otherwise healthy session is diagnostic noise, not a gameplay divergence.)
         const auto t0 = Clock::now();
         AxDspHle::JoinMixWorker();
+        // (A GX-thread fence before hashing was tried and reverted: the GX thread can lag hundreds of ms at a
+        // scene boundary, so waiting for it stalls the lockstep and the hash without it samples GX-written
+        // guest buffers asynchronously. GX-written regions are handled by excluding/qualifying them instead.)
         const auto t1 = Clock::now();
         const uint64_t hash = ComputeMem1Hash();
         const auto t2 = Clock::now();

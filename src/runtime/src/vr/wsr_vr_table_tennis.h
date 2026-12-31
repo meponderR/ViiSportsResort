@@ -88,6 +88,16 @@ struct PngRig {
     uint32_t testLogs = 0u;
     uint32_t missLogs = 0u;
     uint32_t swingLogs = 0u;
+    // Debug-only ball trace for the unattended harness (pngflow telemetry): last position seen by the
+    // local player's racket-ball test (player's frame) and the guest frame it was read on.
+    detail::Vec3 traceBall{0.0f, 0.0f, 0.0f};
+    uint64_t traceBallFrame = 0u;
+    uint32_t traceBallCount = 0u;
+    // Debug-only harness paddle for player 2 (netplay slot 1, mirror == 1): controller pose written by the prop
+    // debug.wiicompiled.pngpaddle2 (Android) / file WSR_PNGPADDLE2_FILE (desktop) on both peers.
+    uint32_t dbgCtl = 0u;
+    uint64_t dbgCtlFrame = 0u;
+    uint32_t dbgLogs = 0u;
     // Face normal at the last paddle contact (player's frame, pointing out of the face the ball met) and the
     // guest frame it was taken on; PngGuideShot aims the player's swing shots along it.
     detail::Vec3 hitFaceN{0.0f, 0.0f, 0.0f};
@@ -123,5 +133,12 @@ bool PngVsCardRecent() noexcept;  // the "VS" card was drawn in the last half se
 void PngTelemetryReset() noexcept;
 void PngTelemetryFlow(uint32_t stateAddr, const char* tag, uint32_t self, uint32_t ref) noexcept;
 void PngTelemetryReplay(uint32_t ref) noexcept;
+bool PngTelemetryEnabled() noexcept;
+struct PngTelemetryTraceBall {
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    unsigned long long frame = 0u;
+};
+void PngTelemetryReadTraceBall(PngTelemetryTraceBall& out) noexcept;
+void PngTelemetryOppSnapshot(uint32_t callNo) noexcept;
 
 }  // namespace mkw::vr
