@@ -424,6 +424,11 @@ bool prepare_late_stereo_replay(SealedFrame& frame, wgpu::CommandEncoder& cmd, c
 // pass): when nothing shows an immersive frame's native render (no headset does, nor a desktop
 // window mirroring the eyes or black), encode_sealed_frame stops it after the last pass whose EFB
 // copy the eye replays sample.
+// Record a recent EFB copy sampled by a draw in the current render pass so unused mono passes
+// can be pruned cleanly during standalone VR rendering (R3).
+void note_sampled_efb_copy(const TextureRef* ref, bool nativeEfbEffect, bool perspective, bool reducedCopy,
+                           float vpLeft, float vpTop, float vpWidth, float vpHeight) noexcept;
+
 void render(SealedFrame& frame, wgpu::CommandEncoder& cmd, int32_t interpolatedFrame = -1, bool finalize = true,
             int32_t nativeRenderLastPass = INT32_MAX, bool skipRemoteSplitPasses = false);
 // Index of the last recorded pass that resolves an EFB copy other than the display copy, or -1

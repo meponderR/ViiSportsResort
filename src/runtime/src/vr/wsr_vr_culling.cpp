@@ -111,6 +111,55 @@ void NoteCall(uint64_t& total, const char* what) noexcept {
     }
 }
 
+struct HeadCullFrustumEntry {
+    uint32_t addr = 0;
+    uint32_t headBits[12]{};
+    uint64_t frame = 0;
+};
+std::array<HeadCullFrustumEntry, 8> g_headCullFrustums{};
+uint32_t g_headCullWriteIdx = 0;
+std::atomic<uint64_t> g_headCullEpoch{1};
+
+void RecordHeadCullFrustum(uint32_t cf, const float head[12]) noexcept {
+    const uint64_t frame = g_headCullEpoch.fetch_add(1, std::memory_order_relaxed);
+    for (auto& e : g_headCullFrustums) {
+        if (e.addr == cf) {
+            std::memcpy(e.headBits, head, sizeof(e.headBits));
+            e.frame = frame;
+            return;
+        }
+    }
+    auto& e = g_headCullFrustums[g_headCullWriteIdx++ % g_headCullFrustums.size()];
+    e.addr = cf;
+    std::memcpy(e.headBits, head, sizeof(e.headBits));
+    e.frame = frame;
+}
+
+bool MatchesHeadCullViewMatrix(uint32_t mtxAddr) noexcept {
+    if (!Memory::Contains(mtxAddr, 48u)) {
+        return false;
+    }
+    uint32_t cur[12];
+    for (uint32_t i = 0; i < 12u; ++i) {
+        cur[i] = MemoryInline::FlatRead32(mtxAddr + i * 4u);
+    }
+    for (const auto& e : g_headCullFrustums) {
+        if (e.addr != 0u && std::memcmp(cur, e.headBits, sizeof(cur)) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsHeadCullFrustum(uint32_t cf) noexcept {
+    for (const auto& e : g_headCullFrustums) {
+        if (e.addr == cf && MatchesHeadCullViewMatrix(cf)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void MaybeLogCullStats() noexcept {
     CullStats& s = g_cullStats;
     if (s.aabbCalls + s.rpCalls < 60000u) {
@@ -187,6 +236,13 @@ PPC_NATIVE_OVERRIDE(8013DAA0, WsrNw4rFrustumIntersectAabbEx_8013daa0, int32_t,
 extern "C" void WsrRpViewSphereVisible_801cfb80(CpuContext* ctx) {
     mkw::vr::NoteCall(mkw::vr::g_rpTotal, "rpSphere");
     if (mkw::vr::MkwVRObjectCullingEnabled()) {
+        MKW_GUEST_FUNC(801CFB80)(ctx);
+        return;
+    }
+    const uint32_t viewObj = ctx->gpr[3];
+    const uint32_t mtxAddr = Memory::Contains(viewObj + 60u, 4u) ? MemoryInline::FlatRead32(viewObj + 60u) : 0u;
+    if (mtxAddr != 0u && mkw::vr::MatchesHeadCullViewMatrix(mtxAddr)) {
+        // Already tested against our wide (144 deg) head-tracked cull frustum.
         MKW_GUEST_FUNC(801CFB80)(ctx);
         return;
     }
@@ -3406,6 +3462,13 @@ extern "C" void WsrRpPartCuller_802a7e10(CpuContext* ctx) {
         return;
     }
     const uint32_t culler = ctx->gpr[3];
+    const uint32_t rpView = ctx->gpr[4];
+    if (mkw::vr::IsHeadCullFrustum(rpView)) {
+        // r4 is a head-tracked wide frustum built by WsrRpCullFrustumBuild_802a979c; let the game
+        // cull parts strictly outside both eyes' combined FOV (e.g. behind the player's back).
+        MKW_GUEST_FUNC(802A7E10)(ctx);
+        return;
+    }
     const uint32_t bit = 1u << (ctx->gpr[5] & 31u);
     if (!Memory::Contains(culler, 16u)) {
         MKW_GUEST_FUNC(802A7E10)(ctx);
@@ -3477,7 +3540,7 @@ REGISTER_NATIVE_FUNCTION_AS(0x802A7E10, WsrRpPartCuller_802a7e10, "WsrRpPartCull
 // restored after, so the LOD scale is unchanged). The render camera is not touched.
 // Directly bound by bl; the build drops the trait for registered addresses.
 namespace {
-constexpr float kCullHalfFovDeg = 70.0f;
+constexpr float kCullHalfFovDeg = 72.0f;
 }
 
 extern "C" void WsrRpCullFrustumBuild_802a979c(CpuContext* ctx) {
@@ -3542,6 +3605,7 @@ extern "C" void WsrRpCullFrustumBuild_802a979c(CpuContext* ctx) {
     if (widen) {
         Memory::WriteFloat32(cf + 0x88u, projScale);
     }
+    mkw::vr::RecordHeadCullFrustum(cf, head);
 }
 REGISTER_NATIVE_FUNCTION_AS(0x802A979C, WsrRpCullFrustumBuild_802a979c, "WsrRpCullFrustumBuild_802a979c");
 

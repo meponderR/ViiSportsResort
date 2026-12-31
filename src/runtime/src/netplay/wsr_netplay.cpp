@@ -99,6 +99,7 @@ enum class PacketType : uint16_t {
     DiscoverQuery = 12,
     ChannelProbe = 13,
     ChannelProbeReply = 14,
+    StaggeredHash = 15,
 };
 
 #pragma pack(push, 1)
@@ -600,6 +601,76 @@ void TryCompareHashLocked(uint32_t frame) {
     }
 }
 
+void RecordStaggeredHash(uint32_t frame, uint64_t hash, bool isRemote) {
+    struct StaggerEntry {
+        uint32_t frame = 0;
+        uint64_t local = 0;
+        uint64_t remote = 0;
+        bool hasLocal = false;
+        bool hasRemote = false;
+        bool compared = false;
+    };
+    static std::mutex s_staggerMutex;
+    static std::array<StaggerEntry, 64> s_ring{};
+    std::lock_guard<std::mutex> lock(s_staggerMutex);
+    auto& e = s_ring[frame % s_ring.size()];
+    if (e.frame != frame) {
+        e = {};
+        e.frame = frame;
+    }
+    if (isRemote) {
+        e.remote = hash;
+        e.hasRemote = true;
+    } else {
+        e.local = hash;
+        e.hasLocal = true;
+    }
+    if (e.hasLocal && e.hasRemote && !e.compared) {
+        e.compared = true;
+        if (e.local != e.remote) {
+            constexpr uint32_t kChunks = static_cast<uint32_t>(Memory::kMem1Size / (16u * 1024u));
+            constexpr uint32_t kPerFrame = 5u;
+            const uint32_t firstChunk = (frame * kPerFrame) % kChunks;
+            static uint32_t s_staggerLogs = 0;
+            g_desyncCount.fetch_add(1, std::memory_order_relaxed);
+            if (s_staggerLogs++ < 32u) {
+                std::fprintf(stderr,
+                             "[netplay] STAGGERED DESYNC frame=%u chunks=[%u..%u] addr=0x%08X local=0x%016llx remote=0x%016llx\n",
+                             frame, firstChunk, firstChunk + kPerFrame - 1u,
+                             Memory::kMem1CachedBase + firstChunk * 16u * 1024u,
+                             static_cast<unsigned long long>(e.local),
+                             static_cast<unsigned long long>(e.remote));
+                std::fflush(stderr);
+            }
+        }
+    }
+}
+
+uint64_t ComputeStaggeredMem1Hash(uint32_t frame) noexcept {
+    constexpr uint32_t kBase = Memory::kMem1CachedBase;
+    constexpr size_t kSize = Memory::kMem1Size;
+    constexpr size_t kGxFifoOff = 0x007E9200u;
+    constexpr size_t kGxFifoEnd = 0x00869200u;
+    constexpr size_t kChunk = 16u * 1024u;
+    constexpr uint32_t kChunks = static_cast<uint32_t>(kSize / kChunk);
+    constexpr uint32_t kPerFrame = 5u;
+    uint8_t* ptr = Memory::Contains(kBase, kSize) ? Memory::GetPointer(kBase, kSize) : nullptr;
+    if (!ptr) {
+        return 0;
+    }
+    const uint32_t firstChunk = (frame * kPerFrame) % kChunks;
+    uint64_t h = kFnvOffsetBasis;
+    for (uint32_t k = 0; k < kPerFrame; ++k) {
+        const size_t idx = (firstChunk + k) % kChunks;
+        const size_t off = idx * kChunk;
+        const size_t len = std::min(kChunk, kSize - off);
+        if (off >= kGxFifoEnd || off + len <= kGxFifoOff) {
+            h = Fnv1aFast64(ptr + off, len, h);
+        }
+    }
+    return h;
+}
+
 void RecordLocalHash(uint32_t frame, uint64_t hash) {
     std::lock_guard<std::mutex> lock(g_mutex);
     HashState& state = g_hashStates[frame];
@@ -712,6 +783,17 @@ void DumpMem1ChunkHashes(uint32_t frame) {
     if (volatileScan) {
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
         writeTable("hash2_", buildChunkTable(ptr));
+    }
+    // WII_NETPLAY_DUMP_CHUNK=0x006F4000 writes raw 16 KiB of that MEM1 chunk for word-level offline diff.
+    if (const char* chunkEnv = std::getenv("WII_NETPLAY_DUMP_CHUNK"); chunkEnv != nullptr && chunkEnv[0] != '\0') {
+        const unsigned long off = std::strtoul(chunkEnv, nullptr, 0);
+        if (off < kSize) {
+            const size_t len = std::min(kChunk, kSize - static_cast<size_t>(off));
+            char cname[96];
+            std::snprintf(cname, sizeof(cname), "netplay_chunk_%08lx_%s_%u.bin", off, roleName, frame);
+            std::ofstream cout(std::filesystem::path(dir) / cname, std::ios::binary | std::ios::trunc);
+            cout.write(reinterpret_cast<const char*>(ptr + off), static_cast<std::streamsize>(len));
+        }
     }
     // WII_NETPLAY_DUMP_FULL_FRAMES=300,330 also writes the full 24 MiB MEM1 for those frames.
     const char* fullList = std::getenv("WII_NETPLAY_DUMP_FULL_FRAMES");
@@ -1206,6 +1288,10 @@ void PollSocket() {
         case PacketType::Hash:
             NoteRemotePacketReceived();
             RecordRemoteHash(packet.header.frame, packet.header.aux);
+            break;
+        case PacketType::StaggeredHash:
+            NoteRemotePacketReceived();
+            RecordStaggeredHash(packet.header.frame, packet.header.aux, true);
             break;
         default:
             break;
@@ -2798,6 +2884,19 @@ void AdvanceDeterministicFrame() {
             g_activeInputs[i].frame = frame;
             g_activeInputs[i].slot = static_cast<uint8_t>(i);
         }
+    }
+    // Incremental zero-stutter MEM1 sweep: 5 chunks (80 KiB/frame, ~0.04 ms on Quest),
+    // covering all 24 MiB every ~308 frames when monolithic desync_check_interval is 0.
+    // Opt-in via WII_NETPLAY_STAGGERED_HASH=1 so mixed Quest+PC sessions never false-alarm
+    // on host-side VR culling flags.
+    static const bool s_staggeredHash = [] {
+        const char* v = std::getenv("WII_NETPLAY_STAGGERED_HASH");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (s_staggeredHash && role != Role::Off && frame != 0) {
+        const uint64_t sh = ComputeStaggeredMem1Hash(frame);
+        RecordStaggeredHash(frame, sh, false);
+        SendPacket(PacketType::StaggeredHash, frame, sh, nullptr, 0);
     }
     if (desyncInterval > 0 && frame != 0 && (frame % desyncInterval) == 0) {
         // The AX mix worker runs on its own thread and writes voice/FX state into MEM1.

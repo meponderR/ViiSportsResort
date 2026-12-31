@@ -67,7 +67,14 @@ function Write-Log {
     param([string]$Message, [string]$Level = 'INFO')
     $line = ('{0:HH:mm:ss.fff} [{1}] {2}' -f (Get-Date), $Level, $Message)
     Write-Host $line
-    Add-Content -Path $script:LogFile -Value $line -Encoding utf8
+    for ($try = 0; $try -lt 5; $try++) {
+        try {
+            Add-Content -Path $script:LogFile -Value $line -Encoding utf8 -ErrorAction Stop
+            break
+        } catch {
+            Start-Sleep -Milliseconds 30
+        }
+    }
 }
 function Add-Check {
     param([string]$Name, [bool]$Pass, [string]$Detail = '')

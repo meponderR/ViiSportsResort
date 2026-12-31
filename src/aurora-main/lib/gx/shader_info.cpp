@@ -1017,6 +1017,21 @@ UniformRanges build_uniform(const ShaderInfo& info, u32 vtxStart, const BindGrou
                static_cast<u32>(g_gxState.numChans), vtxStart);
     }
   }
+  // Record every recent EFB copy sampled by this draw so unused mono passes can be pruned in VR (R3).
+  if (samplesRecentEfbCopy) {
+    for (int i = 0; i < info.sampledTextures.size(); ++i) {
+      if (!info.sampledTextures.test(i)) {
+        continue;
+      }
+      const auto& tex = get_texture(static_cast<GXTexMapID>(i));
+      if (!tex.ref || !tex.ref->is_recent_efb_copy(currentFrame)) {
+        continue;
+      }
+      const bool reduced = tex.ref->size.width < 200u || tex.ref->size.height < 200u;
+      gfx::note_sampled_efb_copy(tex.ref.get(), nativeEfbEffect, perspective, reduced,
+                                 drawViewport.left, drawViewport.top, drawViewport.width, drawViewport.height);
+    }
+  }
   const UniformReplayLayout replayLayout{
       .projectionOffset = static_cast<uint32_t>(projectionOffset),
       .positionOffset = static_cast<uint32_t>(positionOffset),

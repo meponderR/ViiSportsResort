@@ -223,6 +223,17 @@ struct RenderPass {
   // depth copy (link_composite_source), and skipped where they were recorded.
   bool compositeSource = false;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
+  struct SampledCopy {
+    const TextureRef* ref = nullptr;
+    float vpLeft = 0.f;
+    float vpTop = 0.f;
+    float vpWidth = 0.f;
+    float vpHeight = 0.f;
+    bool nativeEfbEffect = false;
+    bool perspective = false;
+    bool reducedCopy = false;
+  };
+  std::vector<SampledCopy> sampledCopies;
 };
 // Longest a frame waits, all its passes together, for the shaders of copies that are redrawn all the time.
 static constexpr double kRedrawnCopyPipelineWaitMs = 30.0;
@@ -362,7 +373,38 @@ static void release_command_list(CommandList&& list) noexcept {
   g_commandListPool.emplace_back(std::move(list));
 }
 
-static void release_render_pass(RenderPass& pass) noexcept { release_command_list(std::move(pass.commands)); }
+static void release_render_pass(RenderPass& pass) noexcept {
+  pass.sampledCopies.clear();
+  release_command_list(std::move(pass.commands));
+}
+
+void note_sampled_efb_copy(const TextureRef* ref, bool nativeEfbEffect, bool perspective, bool reducedCopy,
+                           float vpLeft, float vpTop, float vpWidth, float vpHeight) noexcept {
+  if (ref == nullptr || g_currentRenderPass >= g_renderPasses.size()) {
+    return;
+  }
+  auto& copies = g_renderPasses[g_currentRenderPass].sampledCopies;
+  for (const auto& existing : copies) {
+    if (existing.ref == ref && existing.nativeEfbEffect == nativeEfbEffect &&
+        existing.perspective == perspective && existing.reducedCopy == reducedCopy &&
+        existing.vpLeft == vpLeft && existing.vpTop == vpTop &&
+        existing.vpWidth == vpWidth && existing.vpHeight == vpHeight) {
+      return;
+    }
+  }
+  if (copies.size() < 32u) {
+    copies.push_back(RenderPass::SampledCopy{
+        .ref = ref,
+        .vpLeft = vpLeft,
+        .vpTop = vpTop,
+        .vpWidth = vpWidth,
+        .vpHeight = vpHeight,
+        .nativeEfbEffect = nativeEfbEffect,
+        .perspective = perspective,
+        .reducedCopy = reducedCopy,
+    });
+  }
+}
 
 static void recycle_render_passes(std::vector<RenderPass>& passes) noexcept {
   for (auto& pass : passes) {
@@ -2909,6 +2951,121 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
       filterRemoteSplitPasses = true;
     }
   }
+  std::vector<bool> keepMonoPass;
+  if (filterRemoteSplitPasses && invocation.renderLastPass >= 0 &&
+      invocation.renderLastPass < static_cast<int32_t>(renderPasses.size())) {
+    static const bool s_r3Prune = [] {
+#if defined(__ANDROID__)
+      return android_debug::property_int("debug.viisports.r3_prune", 1) != 0;
+#else
+      const char* v = std::getenv("WSR_R3_PRUNE");
+      return v == nullptr || v[0] != '0';
+#endif
+    }();
+    if (s_r3Prune) {
+      const size_t n = renderPasses.size();
+      std::vector<const TextureRef*> needed;
+      needed.reserve(16);
+      const auto needCopy = [&](const TextureRef* ref) {
+        if (ref == nullptr) return;
+        for (const TextureRef* existing : needed) {
+          if (existing == ref) return;
+        }
+        needed.push_back(ref);
+      };
+      const auto isNeeded = [&](const TextureRef* ref) {
+        if (ref == nullptr) return false;
+        for (const TextureRef* existing : needed) {
+          if (existing == ref) return true;
+        }
+        return false;
+      };
+      keepMonoPass.assign(n, false);
+      // Seed from every pass's non-nativeEfbEffect eye draws (e.g. pass 36) and persistent bakes.
+      for (size_t i = n; i-- > 0;) {
+        const auto& p = renderPasses[i];
+        bool keep = !p.efbTarget || p.requireReadyPipelines || p.compositeSource;
+        if (isNeeded(p.resolveTarget.get())) {
+          keep = true;
+        }
+        if (keep && i <= static_cast<size_t>(invocation.renderLastPass)) {
+          keepMonoPass[i] = true;
+          for (const auto& sc : p.sampledCopies) {
+            needCopy(sc.ref);
+          }
+        } else if (static_cast<int32_t>(i) > invocation.renderLastPass) {
+          // Pass runs in the stereo eyes (e.g. display pass 36): seed copies read by kept P1 draws.
+          for (const auto& sc : p.sampledCopies) {
+            if (sc.nativeEfbEffect) {
+              continue;
+            }
+            if (sc.vpWidth > 0.f && sc.vpHeight > 0.f &&
+                !stereo_replay::subviews_overlap({sc.vpLeft, sc.vpTop, sc.vpWidth, sc.vpHeight},
+                                                 nativePlayerRegion)) {
+              continue;
+            }
+            needCopy(sc.ref);
+          }
+        }
+      }
+      // Second reverse pass: transitively pull in producers of newly seeded copies.
+      for (size_t i = n; i-- > 0;) {
+        if (i > static_cast<size_t>(invocation.renderLastPass) || keepMonoPass[i]) {
+          continue;
+        }
+        const auto& p = renderPasses[i];
+        if (isNeeded(p.resolveTarget.get())) {
+          keepMonoPass[i] = true;
+          for (const auto& sc : p.sampledCopies) {
+            needCopy(sc.ref);
+          }
+        }
+      }
+      // Conservative EFB-carry guard: if a kept pass does NOT start with a full clear/copyClear,
+      // keep earlier passes back to the preceding full clear so its EFB contents stay intact.
+      for (size_t i = 0; i <= static_cast<size_t>(invocation.renderLastPass); ++i) {
+        if (!keepMonoPass[i]) continue;
+        size_t j = i;
+        while (j > 0 && !(renderPasses[j].clearColor && renderPasses[j].clearDepth) &&
+               !pass_starts_with_copy_clear(renderPasses[j])) {
+          --j;
+          if (renderPasses[j].efbTarget && !keepMonoPass[j]) {
+            // Skip remote split panes that already satisfy <5% overlap.
+            const auto& pj = renderPasses[j];
+            if (pj.resolveTarget && !pj.displayCopyResolve && pj.resolveRect.width >= 200 &&
+                pj.resolveRect.height >= 200) {
+              const float rl = static_cast<float>(pj.resolveRect.x);
+              const float rt = static_cast<float>(pj.resolveRect.y);
+              const float rw = static_cast<float>(pj.resolveRect.width);
+              const float rh = static_cast<float>(pj.resolveRect.height);
+              const float ox = std::max(0.f, std::min(rl + rw, nativePlayerRegion.left + nativePlayerRegion.width) -
+                                                 std::max(rl, nativePlayerRegion.left));
+              const float oy = std::max(0.f, std::min(rt + rh, nativePlayerRegion.top + nativePlayerRegion.height) -
+                                                 std::max(rt, nativePlayerRegion.top));
+              if (ox * oy < rw * rh * 0.05f) {
+                continue;
+              }
+            }
+            keepMonoPass[j] = true;
+          }
+        }
+      }
+      static uint32_t s_r3LogCount = 0;
+      if (s_r3LogCount < 8u) {
+        ++s_r3LogCount;
+        uint32_t skipped = 0;
+        std::string list;
+        for (size_t i = 0; i <= static_cast<size_t>(invocation.renderLastPass); ++i) {
+          if (!keepMonoPass[i]) {
+            ++skipped;
+            list += fmt::format(" {}", i);
+          }
+        }
+        Log.info("[r3-prune] skipped {}/{} mono passes:{}", skipped,
+                 static_cast<size_t>(invocation.renderLastPass) + 1, list);
+      }
+    }
+  }
   for (u32 i = 0; i < renderPasses.size(); ++i) {
     const auto& passInfo = renderPasses[i];
     if (invocation.replayLastPass >= 0 && i > static_cast<u32>(invocation.replayLastPass)) {
@@ -2927,6 +3084,9 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
     if (static_cast<int32_t>(i) > invocation.renderLastPass) {
       // Nothing after the last replay-feeding resolve is shown or sampled on a headset; the
       // bakes above are all these passes owe the eye replays.
+      continue;
+    }
+    if (!keepMonoPass.empty() && i < keepMonoPass.size() && !keepMonoPass[i]) {
       continue;
     }
     // In 2P VR standalone without Partner TV active, the remote player's split-screen EFB passes
@@ -4040,11 +4200,12 @@ void gpu_timing_begin_frame() noexcept {
   if (!gpu_timing_enabled() || !gpu_timing_create_slots()) {
     return;
   }
-  const uint32_t index = g_gpuTimingNextSlot;
-  g_gpuTimingNextSlot = (g_gpuTimingNextSlot + 1) % kGpuTimingSlots;
-  auto& slot = g_gpuTimingSlots[index];
+  uint32_t index = 0;
   {
     std::lock_guard lock(g_gpuTimingMutex);
+    index = g_gpuTimingNextSlot;
+    g_gpuTimingNextSlot = (g_gpuTimingNextSlot + 1) % kGpuTimingSlots;
+    auto& slot = g_gpuTimingSlots[index];
     if (slot.reading && !slot.mapped) {
       ++g_gpuTimingSkipped; // the GPU is more than a ring behind; leave this frame untimed
       return;
@@ -4055,6 +4216,7 @@ void gpu_timing_begin_frame() noexcept {
     }
     slot.reading = false;
   }
+  auto& slot = g_gpuTimingSlots[index];
   slot.pairs = 0;
   slot.open = true;
   g_gpuTimingCurrent = static_cast<int32_t>(index);

@@ -2570,6 +2570,7 @@ struct RetainedStereoContext {
   uint64_t contentTag = AURORA_STEREO_CONTENT_TAG_UNKNOWN;
   uint64_t boundary = 0;
   uint64_t interval = 0;
+  uint64_t blendInterval = 0;
   uint32_t logicalFrame = 0;
   StereoSceneAnchor anchor;
   StereoSceneAnchor previousAnchor;
@@ -2607,7 +2608,8 @@ void log_stereo_motion(const AuroraStereoFrame& input, uint64_t sampleTime, floa
   maxRejected = std::max(maxRejected, draws.rejectedDraws);
   if (samples.samples == 0 && samples.lastSceneTime == 0)
     start = std::chrono::steady_clock::now();
-  samples.record(sampleTime, retained.boundary, retained.interval, retained.continuous, weight);
+  const uint64_t sampleInterval = retained.blendInterval ? retained.blendInterval : retained.interval;
+  samples.record(sampleTime, retained.boundary, sampleInterval, retained.continuous, weight);
   const auto now = std::chrono::steady_clock::now();
   const double seconds = std::chrono::duration<double>(now - start).count();
   if (seconds < 1.0)
@@ -2694,8 +2696,9 @@ gfx::StereoReplayFrame interpolated_stereo_frame(const AuroraStereoFrame& input,
   const uint64_t sampleTime =
       g_stereoPlaybackClock.sample_time(input.displayTimeNanos, input.displayPeriodNanos, now,
                                         input.exactDisplayTimes);
+  const uint64_t blendInterval = retained.blendInterval ? retained.blendInterval : retained.interval;
   weight = retained.continuous
-               ? stereo::interpolation_weight(sampleTime, retained.boundary, retained.interval)
+               ? stereo::interpolation_weight(sampleTime, retained.boundary, blendInterval)
                : 1.0f;
   log_stereo_motion(input, sampleTime, weight);
   auto anchor = retained.anchor;
@@ -2805,12 +2808,13 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx, u
   gfx::set_stereo_excluded_subviews(sceneAnchor.excludedSubviews, sceneAnchor.excludedSubviewCount);
   ctx.scheduleBaseNanos = g_presentScheduleBaseNanos.load(std::memory_order_acquire);
   ctx.scheduleIntervalNanos = g_presentScheduleIntervalNanos.load(std::memory_order_acquire);
-  // One missed game frame (up to 2.5 intervals) still blends: the images held the previous frame meanwhile, so
-  // blending on from it is smooth, where cutting to the new one jumped by two frames of motion. Longer gaps cut.
-  bool continuous = g_retainedStereo.contentTag == contentTag &&
-                    g_retainedStereo.interval != 0 && ctx.scheduleIntervalNanos != 0 &&
-                    ctx.scheduleBaseNanos > g_retainedStereo.boundary &&
-                    ctx.scheduleBaseNanos - g_retainedStereo.boundary <= ctx.scheduleIntervalNanos * 5 / 2 &&
+  // Up to 4 intervals still blends across heavy scenes (e.g. 20-30 FPS game speed on 72/80/90 Hz headsets):
+  // the actual gap becomes blendInterval so motion interpolates smoothly instead of cutting. Longer gaps cut.
+  const bool inContinuityWindow = g_retainedStereo.contentTag == contentTag &&
+                                  g_retainedStereo.interval != 0 && ctx.scheduleIntervalNanos != 0 &&
+                                  ctx.scheduleBaseNanos > g_retainedStereo.boundary &&
+                                  ctx.scheduleBaseNanos - g_retainedStereo.boundary <= ctx.scheduleIntervalNanos * 4;
+  bool continuous = inContinuityWindow &&
                     g_retainedStereo.anchor.active == sceneAnchor.active &&
                     g_retainedStereo.anchor.localPlayerCount == sceneAnchor.localPlayerCount &&
                     g_retainedStereo.anchor.localPlayerIndex == sceneAnchor.localPlayerIndex &&
@@ -2894,13 +2898,18 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx, u
   gfx::seal_frame(sealedFrame);
   ctx.retainStereo = gx::stereo_frame_interpolation_active() && gfx::has_late_stereo_replay(sealedFrame);
   continuous = continuous && ctx.retainStereo;
+  const uint64_t blendInterval =
+      continuous && ctx.scheduleIntervalNanos != 0 && ctx.scheduleBaseNanos > g_retainedStereo.boundary
+          ? std::clamp<uint64_t>(ctx.scheduleBaseNanos - g_retainedStereo.boundary, ctx.scheduleIntervalNanos,
+                                 ctx.scheduleIntervalNanos * 4)
+          : ctx.scheduleIntervalNanos;
   const auto previousAnchor = g_retainedStereo.anchor;
   g_retainedStereo = {contentTag,       ctx.scheduleBaseNanos, ctx.scheduleIntervalNanos,
-                      ctx.logicalFrame, sceneAnchor,           previousAnchor,
-                      continuous, cameraMotion};
+                      blendInterval,    ctx.logicalFrame,      sceneAnchor,
+                      previousAnchor,   continuous,            cameraMotion};
   const uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now().time_since_epoch()).count();
-  g_stereoPlaybackClock.begin_scene(ctx.scheduleBaseNanos, ctx.scheduleIntervalNanos, now, continuous);
+  g_stereoPlaybackClock.begin_scene(ctx.scheduleBaseNanos, blendInterval, now, continuous);
   if (ctx.scheduleBaseNanos != 0) {
     const int64_t sealOffset = static_cast<int64_t>(now) - static_cast<int64_t>(ctx.scheduleBaseNanos);
     g_workerTimings.sealOffsetMinNs = std::min(g_workerTimings.sealOffsetMinNs, sealOffset);

@@ -469,7 +469,10 @@ static void apply_xf_projection() {
     proj.m3[2] = -1.0f;
   }
 
-  g_gxState.stateDirty = true;
+  if (std::memcmp(&g_gxState.proj, &proj, sizeof(proj)) != 0) {
+    g_gxState.proj = proj;
+    g_gxState.stateDirty = true;
+  }
 }
 
 // Forward declarations for register handlers
@@ -771,10 +774,14 @@ static void handle_bp(u32 value, bool bigEndian) {
   }
 
   // Indirect texture mask (0x0F).
-  case 0x0F:
-    g_gxState.indTexMask = static_cast<u8>(value & 0xFF);
-    g_gxState.stateDirty = true;
+  case 0x0F: {
+    const u8 nextMask = static_cast<u8>(value & 0xFF);
+    if (g_gxState.indTexMask != nextMask) {
+      g_gxState.indTexMask = nextMask;
+      g_gxState.stateDirty = true;
+    }
     break;
+  }
 
   // TEV indirect stages (0x10-0x1F)
   case 0x10:
@@ -827,12 +834,21 @@ static void handle_bp(u32 value, bool bigEndian) {
 
   // Line/point size (0x22)
   case 0x22: {
-    g_gxState.lineWidth = static_cast<u8>(bp_get(value, 8, 0));
-    g_gxState.pointSize = static_cast<u8>(bp_get(value, 8, 8));
-    g_gxState.lineTexOffset = static_cast<GXTexOffset>(bp_get(value, 3, 16));
-    g_gxState.pointTexOffset = static_cast<GXTexOffset>(bp_get(value, 3, 19));
-    g_gxState.lineHalfAspect = bp_get(value, 1, 22) != 0;
-    g_gxState.stateDirty = true;
+    const u8 lineWidth = static_cast<u8>(bp_get(value, 8, 0));
+    const u8 pointSize = static_cast<u8>(bp_get(value, 8, 8));
+    const auto lineTexOffset = static_cast<GXTexOffset>(bp_get(value, 3, 16));
+    const auto pointTexOffset = static_cast<GXTexOffset>(bp_get(value, 3, 19));
+    const bool lineHalfAspect = bp_get(value, 1, 22) != 0;
+    if (g_gxState.lineWidth != lineWidth || g_gxState.pointSize != pointSize ||
+        g_gxState.lineTexOffset != lineTexOffset || g_gxState.pointTexOffset != pointTexOffset ||
+        g_gxState.lineHalfAspect != lineHalfAspect) {
+      g_gxState.lineWidth = lineWidth;
+      g_gxState.pointSize = pointSize;
+      g_gxState.lineTexOffset = lineTexOffset;
+      g_gxState.pointTexOffset = pointTexOffset;
+      g_gxState.lineHalfAspect = lineHalfAspect;
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1056,42 +1072,48 @@ static void handle_bp(u32 value, bool bigEndian) {
   // Fog A/B parameters (0xEE-0xF0)
   // FOG0 (0xEE): A parameter - sign(1)|exp(8)|mantissa(11) partial IEEE 754 float
   case 0xEE: {
-    g_gxState.fog.fog0Raw = value;
-    u32 a_mant = bp_get(value, 11, 0);
-    u32 a_exp = bp_get(value, 8, 11);
-    u32 a_sign = bp_get(value, 1, 19);
-    u32 a_bits = (a_sign << 31) | (a_exp << 23) | (a_mant << 12);
-    std::memcpy(&g_gxState.fog.aRaw, &a_bits, sizeof(g_gxState.fog.aRaw));
-    u32 b_s = g_gxState.fog.fog2Raw & 0x1F;
-    g_gxState.fog.a = std::ldexp(g_gxState.fog.aRaw, static_cast<int>(b_s));
-    g_gxState.stateDirty = true;
+    if (g_gxState.fog.fog0Raw != value) {
+      g_gxState.fog.fog0Raw = value;
+      u32 a_mant = bp_get(value, 11, 0);
+      u32 a_exp = bp_get(value, 8, 11);
+      u32 a_sign = bp_get(value, 1, 19);
+      u32 a_bits = (a_sign << 31) | (a_exp << 23) | (a_mant << 12);
+      std::memcpy(&g_gxState.fog.aRaw, &a_bits, sizeof(g_gxState.fog.aRaw));
+      u32 b_s = g_gxState.fog.fog2Raw & 0x1F;
+      g_gxState.fog.a = std::ldexp(g_gxState.fog.aRaw, static_cast<int>(b_s));
+      g_gxState.stateDirty = true;
+    }
     break;
   }
   // FOG1 (0xEF): B mantissa (24-bit)
   case 0xEF: {
-    g_gxState.fog.fog1Raw = value;
-    g_gxState.fog.bMagnitude = bp_get(value, 24, 0);
-    u32 b_s = g_gxState.fog.fog2Raw & 0x1F;
-    float B_mant = static_cast<float>(g_gxState.fog.bMagnitude) / 8388638.0f;
-    g_gxState.fog.b = std::ldexp(B_mant, static_cast<int>(b_s) - 1);
-    g_gxState.stateDirty = true;
+    if (g_gxState.fog.fog1Raw != value) {
+      g_gxState.fog.fog1Raw = value;
+      g_gxState.fog.bMagnitude = bp_get(value, 24, 0);
+      u32 b_s = g_gxState.fog.fog2Raw & 0x1F;
+      float B_mant = static_cast<float>(g_gxState.fog.bMagnitude) / 8388638.0f;
+      g_gxState.fog.b = std::ldexp(B_mant, static_cast<int>(b_s) - 1);
+      g_gxState.stateDirty = true;
+    }
     break;
   }
   // FOG2 (0xF0): B shift/exponent (5-bit)
   case 0xF0: {
-    g_gxState.fog.fog2Raw = value;
-    u32 b_s = bp_get(value, 5, 0);
-    g_gxState.fog.bShift = b_s;
-    u32 a_mant = bp_get(g_gxState.fog.fog0Raw, 11, 0);
-    u32 a_exp = bp_get(g_gxState.fog.fog0Raw, 8, 11);
-    u32 a_sign = bp_get(g_gxState.fog.fog0Raw, 1, 19);
-    u32 a_bits = (a_sign << 31) | (a_exp << 23) | (a_mant << 12);
-    std::memcpy(&g_gxState.fog.aRaw, &a_bits, sizeof(g_gxState.fog.aRaw));
-    g_gxState.fog.a = std::ldexp(g_gxState.fog.aRaw, static_cast<int>(b_s));
-    g_gxState.fog.bMagnitude = bp_get(g_gxState.fog.fog1Raw, 24, 0);
-    float B_mant = static_cast<float>(g_gxState.fog.bMagnitude) / 8388638.0f;
-    g_gxState.fog.b = std::ldexp(B_mant, static_cast<int>(b_s) - 1);
-    g_gxState.stateDirty = true;
+    if (g_gxState.fog.fog2Raw != value) {
+      g_gxState.fog.fog2Raw = value;
+      u32 b_s = bp_get(value, 5, 0);
+      g_gxState.fog.bShift = b_s;
+      u32 a_mant = bp_get(g_gxState.fog.fog0Raw, 11, 0);
+      u32 a_exp = bp_get(g_gxState.fog.fog0Raw, 8, 11);
+      u32 a_sign = bp_get(g_gxState.fog.fog0Raw, 1, 19);
+      u32 a_bits = (a_sign << 31) | (a_exp << 23) | (a_mant << 12);
+      std::memcpy(&g_gxState.fog.aRaw, &a_bits, sizeof(g_gxState.fog.aRaw));
+      g_gxState.fog.a = std::ldexp(g_gxState.fog.aRaw, static_cast<int>(b_s));
+      g_gxState.fog.bMagnitude = bp_get(g_gxState.fog.fog1Raw, 24, 0);
+      float B_mant = static_cast<float>(g_gxState.fog.bMagnitude) / 8388638.0f;
+      g_gxState.fog.b = std::ldexp(B_mant, static_cast<int>(b_s) - 1);
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1116,13 +1138,16 @@ static void handle_bp(u32 value, bool bigEndian) {
     u8 b = bp_get(value, 8, 0);
     u8 g = bp_get(value, 8, 8);
     u8 r = bp_get(value, 8, 16);
-    g_gxState.fog.color = {
+    const Vec4<float> nextColor{
         static_cast<float>(r) / 255.f,
         static_cast<float>(g) / 255.f,
         static_cast<float>(b) / 255.f,
         1.f,
     };
-    g_gxState.stateDirty = true;
+    if (std::memcmp(&g_gxState.fog.color, &nextColor, sizeof(nextColor)) != 0) {
+      g_gxState.fog.color = nextColor;
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1144,6 +1169,7 @@ static void handle_bp(u32 value, bool bigEndian) {
       // K color register (8-bit components)
       if (idx < GX_MAX_KCOLOR) {
         auto& kc = g_gxState.kcolors[idx];
+        const auto prev = kc;
         if (isRA) {
           kc[0] = static_cast<float>(bp_get(value, 8, 0)) / 255.f;  // R
           kc[3] = static_cast<float>(bp_get(value, 8, 12)) / 255.f; // A
@@ -1151,12 +1177,15 @@ static void handle_bp(u32 value, bool bigEndian) {
           kc[2] = static_cast<float>(bp_get(value, 8, 0)) / 255.f;  // B
           kc[1] = static_cast<float>(bp_get(value, 8, 12)) / 255.f; // G
         }
-        g_gxState.stateDirty = true;
+        if (std::memcmp(&prev, &kc, sizeof(kc)) != 0) {
+          g_gxState.stateDirty = true;
+        }
       }
     } else {
       // TEV color register (11-bit signed components)
       if (idx < MaxTevRegs) {
         auto& cr = g_gxState.colorRegs[idx];
+        const auto prev = cr;
         if (isRA) {
           // 11-bit signed: sign-extend from 11 bits
           s32 r = bp_get(value, 11, 0);
@@ -1177,7 +1206,9 @@ static void handle_bp(u32 value, bool bigEndian) {
           cr[2] = static_cast<float>(b) / 255.f;
           cr[1] = static_cast<float>(g) / 255.f;
         }
-        g_gxState.stateDirty = true;
+        if (std::memcmp(&prev, &cr, sizeof(cr)) != 0) {
+          g_gxState.stateDirty = true;
+        }
       }
     }
     break;
@@ -1207,6 +1238,8 @@ static void handle_bp(u32 value, bool bigEndian) {
       col1 |= ~0x7FF;
 
     auto& packedColumn = column == 0 ? info.mtx.m0 : (column == 1 ? info.mtx.m1 : info.mtx.m2);
+    const auto prevMtx = packedColumn;
+    const u8 prevScale = info.adjScaleRaw;
     packedColumn.x = static_cast<float>(col0) / 1024.0f;
     packedColumn.y = static_cast<float>(col1) / 1024.0f;
 
@@ -1221,7 +1254,9 @@ static void handle_bp(u32 value, bool bigEndian) {
     }
     info.scaleExp = static_cast<s8>(info.adjScaleRaw) - 17;
 
-    g_gxState.stateDirty = true;
+    if (std::memcmp(&prevMtx, &packedColumn, sizeof(packedColumn)) != 0 || prevScale != info.adjScaleRaw) {
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1246,6 +1281,7 @@ static void handle_bp(u32 value, bool bigEndian) {
     u32 coordIdx = (regId - 0x30) / 2;
     bool isT = (regId & 1) != 0;
     auto& tcs = g_gxState.texCoordScales[coordIdx];
+    const auto prev = tcs;
     if (isT) {
       tcs.scaleT = static_cast<u16>(bp_get(value, 16, 0));
       tcs.biasT = bp_get(value, 1, 16) != 0;
@@ -1257,7 +1293,9 @@ static void handle_bp(u32 value, bool bigEndian) {
       tcs.lineOffset = bp_get(value, 1, 18) != 0;
       tcs.pointOffset = bp_get(value, 1, 19) != 0;
     }
-    g_gxState.stateDirty = true;
+    if (std::memcmp(&prev, &tcs, sizeof(tcs)) != 0) {
+      g_gxState.stateDirty = true;
+    }
     break;
   }
 
@@ -1284,24 +1322,31 @@ static void handle_bp(u32 value, bool bigEndian) {
     break;
   }
   case 0x4F: {
-    u8 r = bp_get(value, 8, 0);
-    u8 a = bp_get(value, 8, 8);
-    g_gxState.clearColor[0] = static_cast<float>(r) / 255.f;
-    g_gxState.clearColor[3] = static_cast<float>(a) / 255.f;
-    g_gxState.stateDirty = true;
+    const float nextR = static_cast<float>(bp_get(value, 8, 0)) / 255.f;
+    const float nextA = static_cast<float>(bp_get(value, 8, 8)) / 255.f;
+    if (g_gxState.clearColor[0] != nextR || g_gxState.clearColor[3] != nextA) {
+      g_gxState.clearColor[0] = nextR;
+      g_gxState.clearColor[3] = nextA;
+      g_gxState.stateDirty = true;
+    }
     break;
   }
   case 0x50: {
-    u8 b = bp_get(value, 8, 0);
-    u8 g = bp_get(value, 8, 8);
-    g_gxState.clearColor[2] = static_cast<float>(b) / 255.f;
-    g_gxState.clearColor[1] = static_cast<float>(g) / 255.f;
-    g_gxState.stateDirty = true;
+    const float nextB = static_cast<float>(bp_get(value, 8, 0)) / 255.f;
+    const float nextG = static_cast<float>(bp_get(value, 8, 8)) / 255.f;
+    if (g_gxState.clearColor[2] != nextB || g_gxState.clearColor[1] != nextG) {
+      g_gxState.clearColor[2] = nextB;
+      g_gxState.clearColor[1] = nextG;
+      g_gxState.stateDirty = true;
+    }
     break;
   }
   case 0x51: {
-    g_gxState.clearDepth = bp_get(value, 24, 0);
-    g_gxState.stateDirty = true;
+    const u32 nextDepth = bp_get(value, 24, 0);
+    if (g_gxState.clearDepth != nextDepth) {
+      g_gxState.clearDepth = nextDepth;
+      g_gxState.stateDirty = true;
+    }
     break;
   }
   case 0xF4: {
@@ -1645,33 +1690,55 @@ static void handle_xf(const u8* data, u32& pos, u32 size, bool bigEndian) {
         break;
       case 0x09:
         // numChans
-        g_gxState.numChans = val;
-        g_gxState.stateDirty = true;
+        if (g_gxState.numChans != val) {
+          g_gxState.numChans = val;
+          g_gxState.stateDirty = true;
+        }
         break;
-      case 0x0A:
+      case 0x0A: {
         // Ambient color 0
-        g_gxState.colorChannelState[GX_COLOR0].ambColor = unpack_color(val);
-        g_gxState.colorChannelState[GX_ALPHA0].ambColor = unpack_color(val);
-        g_gxState.stateDirty = true;
+        const auto c = unpack_color(val);
+        if (std::memcmp(&g_gxState.colorChannelState[GX_COLOR0].ambColor, &c, sizeof(c)) != 0 ||
+            std::memcmp(&g_gxState.colorChannelState[GX_ALPHA0].ambColor, &c, sizeof(c)) != 0) {
+          g_gxState.colorChannelState[GX_COLOR0].ambColor = c;
+          g_gxState.colorChannelState[GX_ALPHA0].ambColor = c;
+          g_gxState.stateDirty = true;
+        }
         break;
-      case 0x0B:
+      }
+      case 0x0B: {
         // Ambient color 1
-        g_gxState.colorChannelState[GX_COLOR1].ambColor = unpack_color(val);
-        g_gxState.colorChannelState[GX_ALPHA1].ambColor = unpack_color(val);
-        g_gxState.stateDirty = true;
+        const auto c = unpack_color(val);
+        if (std::memcmp(&g_gxState.colorChannelState[GX_COLOR1].ambColor, &c, sizeof(c)) != 0 ||
+            std::memcmp(&g_gxState.colorChannelState[GX_ALPHA1].ambColor, &c, sizeof(c)) != 0) {
+          g_gxState.colorChannelState[GX_COLOR1].ambColor = c;
+          g_gxState.colorChannelState[GX_ALPHA1].ambColor = c;
+          g_gxState.stateDirty = true;
+        }
         break;
-      case 0x0C:
+      }
+      case 0x0C: {
         // Material color 0
-        g_gxState.colorChannelState[GX_COLOR0].matColor = unpack_color(val);
-        g_gxState.colorChannelState[GX_ALPHA0].matColor = unpack_color(val);
-        g_gxState.stateDirty = true;
+        const auto c = unpack_color(val);
+        if (std::memcmp(&g_gxState.colorChannelState[GX_COLOR0].matColor, &c, sizeof(c)) != 0 ||
+            std::memcmp(&g_gxState.colorChannelState[GX_ALPHA0].matColor, &c, sizeof(c)) != 0) {
+          g_gxState.colorChannelState[GX_COLOR0].matColor = c;
+          g_gxState.colorChannelState[GX_ALPHA0].matColor = c;
+          g_gxState.stateDirty = true;
+        }
         break;
-      case 0x0D:
+      }
+      case 0x0D: {
         // Material color 1
-        g_gxState.colorChannelState[GX_COLOR1].matColor = unpack_color(val);
-        g_gxState.colorChannelState[GX_ALPHA1].matColor = unpack_color(val);
-        g_gxState.stateDirty = true;
+        const auto c = unpack_color(val);
+        if (std::memcmp(&g_gxState.colorChannelState[GX_COLOR1].matColor, &c, sizeof(c)) != 0 ||
+            std::memcmp(&g_gxState.colorChannelState[GX_ALPHA1].matColor, &c, sizeof(c)) != 0) {
+          g_gxState.colorChannelState[GX_COLOR1].matColor = c;
+          g_gxState.colorChannelState[GX_ALPHA1].matColor = c;
+          g_gxState.stateDirty = true;
+        }
         break;
+      }
       case 0x0E:
       case 0x0F:
       case 0x10:
@@ -3819,18 +3886,28 @@ bool handle_aurora(const u8* data, u32& pos, u32 size, bool bigEndian) {
     pos += 1;
     CHECK(idx < MaxTluts, "invalid tlut slot {}", idx);
     auto& slot = g_gxState.loadedTluts[idx];
-    slot.data = reinterpret_cast<const void*>(read_u64(data + pos, bigEndian));
+    const void* nextData = reinterpret_cast<const void*>(read_u64(data + pos, bigEndian));
     pos += 8;
-    slot.format = static_cast<GXTlutFmt>(read_u32(data + pos, bigEndian));
+    const auto nextFormat = static_cast<GXTlutFmt>(read_u32(data + pos, bigEndian));
     pos += 4;
-    slot.numEntries = read_u16(data + pos, bigEndian);
+    const u16 nextNumEntries = read_u16(data + pos, bigEndian);
     pos += 2;
-    slot.tlutObjId = read_u32(data + pos, bigEndian);
+    const u32 nextObjId = read_u32(data + pos, bigEndian);
     pos += 4;
-    slot.tlutDataVersion = read_u32(data + pos, bigEndian);
+    const u32 nextDataVersion = read_u32(data + pos, bigEndian);
     pos += 4;
+    const bool changed = slot.data != nextData || slot.format != nextFormat || slot.numEntries != nextNumEntries ||
+                         slot.tlutObjId != nextObjId || slot.tlutDataVersion != nextDataVersion ||
+                         slot.no_cache();
+    slot.data = nextData;
+    slot.format = nextFormat;
+    slot.numEntries = nextNumEntries;
+    slot.tlutObjId = nextObjId;
+    slot.tlutDataVersion = nextDataVersion;
     slot.set_no_cache(false); // Reset no-cache flag
-    g_gxState.stateDirty = true;
+    if (changed) {
+      g_gxState.stateDirty = true;
+    }
   } else if (subCmd == GX_LOAD_AURORA_DESTROY_TEXOBJ) {
     CHECK(pos + 4 <= size, "GX_LOAD_AURORA_DESTROY_TEXOBJ read overrun");
     evict_texture_object(read_u32(data + pos, bigEndian));
