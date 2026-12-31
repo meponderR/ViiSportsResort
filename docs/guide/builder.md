@@ -13,11 +13,13 @@ on the game's virtual NAND, and **Saves** backs up your progress and moves it to
 | System       | How to get it                      |
 | ------------ | ---------------------------------- |
 | Windows x64  | [The release](#getting-it)         |
-| Linux, macOS | [From a clone](#from-a-clone)      |
+| Linux x64, arm64 | [The release](#linux)          |
+| macOS        | [From a clone](#from-a-clone)      |
 
-The game itself is a Windows program. On Linux and macOS the builder makes that same Windows game and
-starts it with Wine (`wine` on the `PATH`, or the program named in the `VIISPORTS_WINE` variable) or Steam's Proton.
-The game needs an OpenXR headset, which plain Wine probably cannot give it, so Proton is the likelier way to play.
+**On Linux** the builder makes a native Linux game, without Wine: see [Linux](#linux).
+
+**On macOS** it makes the Windows game and starts it with Wine (`wine` on the `PATH`, or the program named in the
+`VIISPORTS_WINE` variable). The game needs an OpenXR headset, which Wine probably cannot give it. This is untested.
 
 ## Quick start
 
@@ -85,6 +87,35 @@ cargo run --release
 ```
 
 `cargo run --release --example build -- <kit or clone> [disc] [--us-disc=<disc>] [--smoke-test]` runs the same steps without a window.
+
+### Linux
+
+::: warning Not played in a headset yet
+The Linux game has only been run with a simulated headset. Nobody has played it with a real one. The arm64 version is even
+less tested: its game has only been started under emulation, and its builder not at all.
+:::
+
+The builder and the game run natively, without Wine. You need Ubuntu 24.04 or a system as new (glibc 2.39), with WebKitGTK 4.1 and
+OpenSSL 3. On Ubuntu:
+
+```bash
+sudo apt install libwebkit2gtk-4.1-0
+```
+
+1. Download `ViiSportsBuilder-<version>-linux-x64.tar.gz`, or `linux-arm64` for a 64-bit ARM computer, from the
+   [latest release](https://github.com/meponderR/ViiSportsResort/releases/latest).
+2. Unpack it with `tar -xzf` and start `ViiSportsBuilder` in it.
+3. Go on with step 2 of the [quick start](#quick-start). Start your headset's OpenXR runtime, such as SteamVR or Monado, before you
+   press **Play**.
+
+What differs from Windows:
+
+- The game needs a C++ compiler's libraries and some development packages. **What you need** on the Build page names the
+  missing ones with the command that installs them (`apt`, `dnf` or `pacman`).
+- From a clone, Tauri needs the [packages it lists](https://v2.tauri.app/start/prerequisites/#linux), and the first build also compiles
+  Dawn, the graphics library. That takes a few minutes and about 1 GB of space. The release has it already.
+- Google makes no `adb` for arm64. For a Quest, install your system's (`sudo apt install adb`).
+- The game is `ViiSportsResort`, without `.exe`, in the same kind of folder as on Windows.
 
 ## Play
 

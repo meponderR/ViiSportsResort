@@ -33,7 +33,8 @@ That means three things:
 | Windows x64 PCVR (OpenXR) | The main version                                     |
 | Windows flat screen       | Only for development: the game needs a headset       |
 | Meta Quest 3 standalone   | Runs, but [below 60 fps](/technical/quest) in several sports |
-| Steam Frame / SteamOS     | A target; no work done                               |
+| Linux x86_64 PCVR (OpenXR) | Builds and runs with a simulated headset; [not played in a real one yet](/guide/builder#linux) |
+| Steam Frame (Linux arm64) | A target; compiles, but has only been started under emulation |
 
 ## Standing on
 

@@ -13,7 +13,7 @@ hooks, and per-run findings.
 Target platforms, all Vulkan:
 1. Windows x64 (`XR_KHR_vulkan_enable2`, `AURORA_DAWN_VULKAN_ABI = 1`): the active target
 2. Meta Quest standalone (Android arm64): runs, parked
-3. Steam Frame / SteamOS (Linux): not started
+3. Linux x86_64: builds and runs with a simulated headset, no headset playtest yet. Linux arm64 (Steam Frame): compiles, only started under emulation
 
 ## Guardrails
 1. **No guessed addresses or offsets.** Verify every `PPC_NATIVE_OVERRIDE`, `entry_observer`, guest pointer and
@@ -85,8 +85,10 @@ translator inlines small leaf functions, so check the caller's generated file fi
 | `src/builder/core/`                      | Desktop builder without its window (Rust): build steps, launcher, game settings (`settings.rs`, in step with `runtime_config.h`), Mii database, save backups and Quest copies (`saves.rs`, `quest.rs`), updating itself (`updates.rs`); tests: `cargo test -p viisports-core` in `src/builder` |
 | `src/builder/app/`                       | Its window (Tauri): commands in `src/main.rs`, pages in `ui/` (plain HTML, CSS and JS, no npm)                                                                                                         |
 | `src/builder/editor/`                    | Our entry point bundled into mii-creator (which is never committed)                                                                                                                                    |
+| `tools/build.sh`, `tools/build_dawn_linux.sh` | Linux counterparts of `build.ps1` and `build_dawn_vulkan.ps1` (arm64: `src/runtime/cmake/linux-aarch64.cmake`) |
+| `src/builder/core/src/native.rs`         | What differs where the builder makes the native Linux game: file names, build folder, Dawn, system packages |
 | `tools/quest_kit.py`                     | Makes `tools/quest-kit`: the Quest app compiled without the game, for the released builder (`quest_build.rs`, `ndk.rs`, `apk.rs` in the core)                                                          |
-| `.github/workflows/`                     | `builder.yml` tests the builder; `release.yml` makes its Windows package (dev build for `main`, draft release for a `v` tag); `docs.yml` publishes the docs to GitHub Pages                                                                                                         |
+| `.github/workflows/`                     | `builder.yml` tests the builder; `release.yml` makes its packages for Windows and Linux x64 and arm64 (dev build for `main`, draft release for a `v` tag); `docs.yml` publishes the docs to GitHub Pages                                                                                                         |
 | `tools/package_builder.py`               | Makes the builder's release archive (no clone needed to use it)                                                                                                                                        |
 | `tools/make_us_text.py`                  | American English text from the user's own NTSC-U disc; the builder's `us_text.rs` must make the same file                                                                                              |
 | `tools/gen_vr_callouts.py`               | Generates the VR callout images                                                                                                                                                                        |

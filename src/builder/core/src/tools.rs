@@ -1,4 +1,5 @@
 use crate::config::write_atomic;
+use crate::native;
 use crate::process::{command, Cancel, Log};
 use crate::Workspace;
 use anyhow::{bail, Context, Result};
@@ -194,7 +195,7 @@ pub fn install(ws: &Workspace, tools: Vec<BuildTool>, log: Log, cancel: &Cancel)
                         fs::remove_dir_all(&old)?;
                         if tool.folder == Some(COMPILER) {
                             log("This is another compiler, so everything is compiled again.");
-                            for made in ["build/win-vulkan", "build/quest"].map(|f| ws.at(f)).iter().filter(|f| f.exists()) {
+                            for made in [native::BUILD, "build/quest"].map(|f| ws.at(f)).iter().filter(|f| f.exists()) {
                                 fs::remove_dir_all(made)?;
                             }
                         }

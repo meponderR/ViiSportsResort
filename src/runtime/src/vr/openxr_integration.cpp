@@ -49,6 +49,13 @@
 #define XR_USE_TIMESPEC
 #include <openxr/openxr_platform.h>
 #define MKW_OPENXR_GRAPHICS_BACKEND 1
+#elif defined(__linux__)
+// Desktop Linux: the PC backend, with the POSIX clock conversion.
+#include "vr/openxr_windows.h"
+#include <time.h>
+#define XR_USE_TIMESPEC
+#include <openxr/openxr_platform.h>
+#define MKW_OPENXR_GRAPHICS_BACKEND 1
 #elif defined(MKW_PLATFORM_VISIONOS)
 // Apple Vision Pro: the private CompositorServices provider (vr/visionos) stands in for the
 // OpenXR loader and runtime; Aurora renders with Dawn's Metal backend into its IOSurfaces.
@@ -91,6 +98,10 @@ void ConfigurePolicy(bool enabled) noexcept {
 
 #if defined(_WIN32)
 using GraphicsBackend = OpenXRWindowsBackend;
+
+#elif defined(__linux__) && !defined(__ANDROID__)
+using GraphicsBackend = OpenXRWindowsBackend;
+inline constexpr const char* kGraphicsBackendName = "Vulkan";
 
 #elif defined(MKW_PLATFORM_VISIONOS)
 using GraphicsBackend = OpenXRMetalBackend;
@@ -458,6 +469,11 @@ public:
         // graphics extension exists for it to advertise.
         config.required_extensions = {};
         config.optional_extensions = {"XR_KHR_convert_timespec_time", "XR_FB_display_refresh_rate"};
+        AddHandMeshExtensions(config);
+#elif defined(__linux__) && !defined(__ANDROID__)
+        config.required_extensions = {"XR_KHR_vulkan_enable2"};
+        config.optional_extensions = {"XR_KHR_convert_timespec_time",
+                                      "XR_FB_display_refresh_rate", "XR_EXT_performance_settings"};
         AddHandMeshExtensions(config);
 #else
         // Either Vulkan binding extension is acceptable; the backend picks

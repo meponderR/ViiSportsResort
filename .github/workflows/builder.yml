@@ -27,7 +27,11 @@ env:
 
 jobs:
   test:
-    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
       run:
@@ -37,7 +41,13 @@ jobs:
 
       - name: Check that every part has the same version
         working-directory: tools
-        run: python -c "import package_builder; print(package_builder.project_version())"
+        run: $(command -v python3 || command -v python) -c "import package_builder; print(package_builder.project_version())"
+
+      - name: Install what Tauri needs on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev librsvg2-dev libssl-dev libxdo-dev
 
       - name: Install Rust
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
@@ -47,7 +57,7 @@ jobs:
           path: |
             ~/.cargo/registry
             src/builder/target
-          key: builder-tests-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('src/builder/Cargo.lock') }}
+          key: builder-tests-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('src/builder/Cargo.lock') }}
 
       - name: Test
         working-directory: src/builder

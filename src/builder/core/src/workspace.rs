@@ -1,5 +1,6 @@
 use crate::config::{write_atomic, GameConfig};
 use crate::mii_db;
+use crate::native::GAME_EXE;
 use anyhow::{ensure, Context, Result};
 use std::env::consts::EXE_SUFFIX;
 use std::fs;
@@ -8,7 +9,6 @@ use std::path::{Path, PathBuf};
 /// A file only the kit has. It holds the release's version.
 pub const KIT_MARKER: &str = "builder-kit.txt";
 const GAME_FOLDER: &str = "ViiSportsResort";
-pub const GAME_EXE: &str = "ViiSportsResort.exe";
 
 /// The sources to build from, and where the results go. They are either a clone of the repository, or the "kit"
 /// folder that a released builder has next to its executable (made by tools/package_builder.py). The kit has the
@@ -102,7 +102,6 @@ impl Workspace {
         }
         Ok(())
     }
-    /// The game is a Windows program on every system.
     pub fn game_exe(&self) -> PathBuf {
         self.game_out().join(GAME_EXE)
     }

@@ -1,6 +1,7 @@
-//! Puts the finished game together. tools/build.ps1 does the same for a build from the command line: keep the two
-//! in step.
+//! Puts the finished game together. tools/build.ps1 and tools/build.sh do the same for a build from the command line: keep
+//! them in step.
 use crate::config::write_atomic;
+use crate::native;
 use crate::process::{kill_tree, stop_game, Cancel, Log};
 use crate::workspace::slashes;
 use crate::{launcher, Workspace};
@@ -37,16 +38,19 @@ fn copy_into(file: &Path, folder: &Path) -> Result<()> {
 pub fn stage(ws: &Workspace, log: Log, cancel: &Cancel) -> Result<()> {
     log("Putting the game folder together...");
     stop_game()?;
-    let (bin, out) = (ws.at("build/win-vulkan"), ws.game_out());
+    let (bin, out) = (ws.at(native::BUILD), ws.game_out());
     let callouts = out.join("UserData").join("vr_callouts");
     fs::create_dir_all(&callouts)?;
-    for file in ["ViiSportsResort.exe", "dsp_coef.bin", "initial_pipeline_cache.db"] {
+    for file in [native::GAME_EXE, "dsp_coef.bin", "initial_pipeline_cache.db"] {
         copy_into(&bin.join(file), &out)?;
     }
-    for entry in fs::read_dir(&bin)? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
-            copy_into(&path, &out)?;
+    // On Linux everything is in the program itself.
+    if !native::LINUX {
+        for entry in fs::read_dir(&bin)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")) {
+                copy_into(&path, &out)?;
+            }
         }
     }
     let bootstrap = bin.join("wii_bootstrap");

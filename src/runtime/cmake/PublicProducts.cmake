@@ -15,18 +15,18 @@ get_filename_component(MKW_GENERATED_PARENT_DIR "${MKW_GENERATED_DIR}" DIRECTORY
 
 set(DATA_INIT_FILE "${MKW_GENERATED_DIR}/data_sections_init.cpp")
 set(DATA_INIT_BLOB_ASM "${MKW_GENERATED_DIR}/data_sections_init_blobs.S")
-if(MKW_PLATFORM_ANDROID AND EXISTS "${DATA_INIT_BLOB_ASM}")
+if((MKW_PLATFORM_ANDROID OR MKW_PLATFORM_LINUX) AND EXISTS "${DATA_INIT_BLOB_ASM}")
     # The Windows installer generates the blob assembly for PE/COFF. The payload
     # is byte-identical on every platform (the .S only wraps .incbin
     # directives), so rewrite the section syntax for ELF here rather than
-    # requiring a second translation pass for the Quest build. A tree generated
+    # requiring a second translation pass for the Quest and Linux builds. A tree generated
     # with `generate-data-init --target-os android` passes through unchanged.
     file(READ "${DATA_INIT_BLOB_ASM}" MKW_ANDROID_BLOB_ASM_TEXT)
     string(REPLACE ".section .rdata,\"dr\"" ".section .rodata,\"a\",@progbits"
         MKW_ANDROID_BLOB_ASM_ELF "${MKW_ANDROID_BLOB_ASM_TEXT}")
     if(NOT MKW_ANDROID_BLOB_ASM_ELF STREQUAL MKW_ANDROID_BLOB_ASM_TEXT)
         string(APPEND MKW_ANDROID_BLOB_ASM_ELF "\n.section .note.GNU-stack,\"\",@progbits\n")
-        set(DATA_INIT_BLOB_ASM "${CMAKE_CURRENT_BINARY_DIR}/data_sections_init_blobs_android.S")
+        set(DATA_INIT_BLOB_ASM "${CMAKE_CURRENT_BINARY_DIR}/data_sections_init_blobs_elf.S")
         file(WRITE "${DATA_INIT_BLOB_ASM}" "${MKW_ANDROID_BLOB_ASM_ELF}")
         message(STATUS "Rewrote the PE/COFF blob assembly for ELF: ${DATA_INIT_BLOB_ASM}")
     endif()

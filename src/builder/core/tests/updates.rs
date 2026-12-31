@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
+use viisports_core::native::GAME_EXE;
 use viisports_core::process::Cancel;
 use viisports_core::updates::{home, install, recover, Release, Source};
 use viisports_core::{launcher, workspace, Workspace};
@@ -217,7 +218,7 @@ fn a_game_from_another_version_is_noticed() {
     let temp = tempfile::tempdir().unwrap();
     let ws = installed(temp.path());
     assert_eq!(launcher::other_version(&ws), None);
-    put(temp.path(), "ViiSportsResort/ViiSportsResort.exe", "");
+    put(temp.path(), &format!("ViiSportsResort/{GAME_EXE}"), "");
     assert_eq!(launcher::other_version(&ws).as_deref(), Some("")); // from before versions were noted
     put(temp.path(), "ViiSportsResort/game-version.txt", "0.0.1\n");
     assert_eq!(launcher::other_version(&ws).as_deref(), Some("0.0.1"));
